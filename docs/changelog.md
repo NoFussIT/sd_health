@@ -8,7 +8,8 @@
 - New: summary.txt in apps_data/sd_health for the Flipper mobile app to share over Bluetooth
 - New: Deep mode for the fake capacity test (about 380 spots instead of about 95)
 - New: random 4 KB read speed in the speed test
-- New: Settings for vibration, LED, splash screen and the fake test inside Full check
+- New: Settings for vibration, LED and splash screen
+- New: Full check setup page to choose which checks Full check runs. The fake capacity test is off by default because it writes to the card, and Full check warns while it is off
 - New: the LED flashes green, yellow or red on each result
 - Clear saved data now also clears card history
 

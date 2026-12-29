@@ -12,7 +12,7 @@ Created by **[NoFussIT](https://nofussit.co.za)**.
 
 | Check | What it does | Writes to the card? |
 |---|---|---|
-| **Full check** | Runs every check below in a row and gives the card a **health score out of 100** with a grade from A to F | See each check |
+| **Full check** | Runs the checks below in a row and gives the card a **health score out of 100** with a grade from A to F. Which checks it runs is set in **Settings > Full check setup** | See each check |
 | **Card info** | Maker, product name, serial, date, size, format, plus warning signs of a fake card. Also shows the firmware version and free RAM | No |
 | **Space usage** | Biggest folders and files, space lost to cluster size, and what size card to buy as a replacement | No |
 | **Browse space** | Open any folder and see how much space each item inside uses, biggest first | No |
@@ -45,8 +45,16 @@ read-only to the phone and stops when you press Back.
 
 ### Settings
 
-Vibration, LED on result, splash screen, and what Full check does with the fake capacity test
-(Quick, Deep or Skip). Saved to `apps_data/sd_health/settings.txt`.
+Vibration, LED on result and splash screen, plus **Full check setup**, which switches each check
+in Full check on or off.
+
+**The fake capacity test is off in Full check by default**, because it writes to the card.
+Full check shows a warning every time it starts without it, the result screen says
+"Fake test was off", and the details list every skipped check. A fake card can still score
+well without the fake test, so turn it on (Quick or Deep) when you want a complete check.
+The fake test can always be run on its own from the menu.
+
+Settings are saved to `apps_data/sd_health/settings.txt`.
 
 ## How the fake capacity test works
 
@@ -76,6 +84,7 @@ No files are moved or created. **Keep the card in and the Flipper powered until 
 | ![Score](screenshots/4_result.png) | ![Browse](screenshots/7_browse.png) |
 | ![History](screenshots/8_history.png) | ![QR](screenshots/9_qr.png) |
 | ![NFC](screenshots/10_nfc.png) | ![Settings](screenshots/11_settings.png) |
+| ![Full check setup](screenshots/12_full_setup.png) | ![Full check warning](screenshots/13_full_warning.png) |
 | ![Progress](screenshots/3_progress.png) | ![Confirm](screenshots/5_confirm.png) |
 | ![Splash](screenshots/1_splash.png) | ![About](screenshots/6_about.png) |
 

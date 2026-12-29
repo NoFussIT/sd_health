@@ -62,6 +62,7 @@ typedef enum {
     ViewSummary,
     ViewAbout,
     ViewSettings,
+    ViewFullSetup,
     ViewBrowse,
     ViewQr,
     ViewNfc,
@@ -105,7 +106,8 @@ typedef struct {
     bool vibro;
     bool led;
     bool splash;
-    uint8_t full_probe; // fake test inside Full check: 0 quick, 1 deep, 2 skip
+    uint8_t full_fake; // fake test inside Full check: 0 off (default), 1 quick, 2 deep
+    bool full_info, full_space, full_apps, full_scan, full_speed;
 } Settings;
 
 // One row in the space browser
@@ -178,6 +180,7 @@ typedef struct {
     int fake_state; // -1 not tested, 0 genuine, 1 fake / bad
     Settings settings;
     VariableItemList* settings_list;
+    VariableItemList* full_list;
     View* browse;
     View* qr_view;
     View* nfc_view;
@@ -320,17 +323,32 @@ static void report_append(App* app, const char* title, FuriString* body) {
 /* ---------- settings ---------- */
 
 static void settings_load(App* app) {
-    app->settings = (Settings){.vibro = true, .led = true, .splash = true, .full_probe = 0};
+    app->settings = (Settings){
+        .vibro = true,
+        .led = true,
+        .splash = true,
+        .full_fake = 0,
+        .full_info = true,
+        .full_space = true,
+        .full_apps = true,
+        .full_scan = true,
+        .full_speed = true};
     File* f = storage_file_alloc(app->storage);
     if(storage_file_open(f, SETTINGS_PATH, FSAM_READ, FSOM_OPEN_EXISTING)) {
-        char buf[96] = {0};
+        char buf[160] = {0};
         storage_file_read(f, buf, sizeof(buf) - 1);
         char* v;
         if((v = strstr(buf, "vibro="))) app->settings.vibro = v[6] == '1';
         if((v = strstr(buf, "led="))) app->settings.led = v[4] == '1';
         if((v = strstr(buf, "splash="))) app->settings.splash = v[7] == '1';
-        if((v = strstr(buf, "fullprobe=")) && v[10] >= '0' && v[10] <= '2')
-            app->settings.full_probe = v[10] - '0';
+        // "fullfake" replaces the old "fullprobe" key, so the fake test starts off
+        if((v = strstr(buf, "fullfake=")) && v[9] >= '0' && v[9] <= '2')
+            app->settings.full_fake = v[9] - '0';
+        if((v = strstr(buf, "fullinfo="))) app->settings.full_info = v[9] == '1';
+        if((v = strstr(buf, "fullspace="))) app->settings.full_space = v[10] == '1';
+        if((v = strstr(buf, "fullapps="))) app->settings.full_apps = v[9] == '1';
+        if((v = strstr(buf, "fullscan="))) app->settings.full_scan = v[9] == '1';
+        if((v = strstr(buf, "fullspeed="))) app->settings.full_speed = v[10] == '1';
     }
     storage_file_close(f);
     storage_file_free(f);
@@ -341,15 +359,21 @@ static void settings_save(App* app) {
     storage_simply_mkdir(app->storage, REPORT_DIR);
     File* f = storage_file_alloc(app->storage);
     if(storage_file_open(f, SETTINGS_PATH, FSAM_WRITE, FSOM_CREATE_ALWAYS)) {
-        char buf[96];
+        char buf[160];
         int n = snprintf(
             buf,
             sizeof(buf),
-            "vibro=%d\nled=%d\nsplash=%d\nfullprobe=%d\n",
+            "vibro=%d\nled=%d\nsplash=%d\nfullfake=%d\nfullinfo=%d\nfullspace=%d\n"
+            "fullapps=%d\nfullscan=%d\nfullspeed=%d\n",
             app->settings.vibro,
             app->settings.led,
             app->settings.splash,
-            app->settings.full_probe);
+            app->settings.full_fake,
+            app->settings.full_info,
+            app->settings.full_space,
+            app->settings.full_apps,
+            app->settings.full_scan,
+            app->settings.full_speed);
         storage_file_write(f, buf, n);
     }
     storage_file_close(f);
@@ -1733,13 +1757,14 @@ static int32_t worker_fn(void* ctx) {
     if(app->running == TestAll) {
         TestId seq[6];
         size_t nseq = 0;
-        seq[nseq++] = TestInfo;
-        seq[nseq++] = TestSpace;
-        seq[nseq++] = TestApps;
-        if(app->settings.full_probe != 2) seq[nseq++] = TestProbe;
-        seq[nseq++] = TestScan;
-        seq[nseq++] = TestSpeed;
-        app->probe_deep = app->settings.full_probe == 1;
+        const Settings* st = &app->settings;
+        if(st->full_info) seq[nseq++] = TestInfo;
+        if(st->full_space) seq[nseq++] = TestSpace;
+        if(st->full_apps) seq[nseq++] = TestApps;
+        if(st->full_fake) seq[nseq++] = TestProbe;
+        if(st->full_scan) seq[nseq++] = TestScan;
+        if(st->full_speed) seq[nseq++] = TestSpeed;
+        app->probe_deep = st->full_fake == 2;
 
         Verdict worst = VerdictGood;
         int issues = 0, ran = 0, score = 100;
@@ -1766,16 +1791,32 @@ static int32_t worker_fn(void* ctx) {
         app->score = score;
         char head[24];
         snprintf(head, sizeof(head), "Score %d/100 %c", score, score_grade(score));
-        if(issues)
+        bool fake_off = !st->full_fake;
+        if(ran == 0)
+            set_verdict(app, VerdictInfo, "Nothing to run", "Turn checks on in\nSettings");
+        else if(issues && fake_off)
+            set_verdict(app, worst, head, "%d of %d flagged\nFake test was off", issues, ran);
+        else if(issues)
             set_verdict(app, worst, head, "%d of %d checks\nflagged a problem", issues, ran);
+        else if(fake_off)
+            set_verdict(app, VerdictGood, head, "%d checks, all OK\nFake test was off", ran);
         else
             set_verdict(app, VerdictGood, head, "%d checks run\nno problems found", ran);
         furi_string_cat_printf(
-            app->out,
-            "== Health score ==\n%d/100, grade %c\n%s\n",
-            score,
-            score_grade(score),
-            app->settings.full_probe == 2 ? "(fake test skipped\nin Settings)\n" : "");
+            app->out, "== Health score ==\n%d/100, grade %c\n", score, score_grade(score));
+        if(nseq < 6) {
+            furi_string_cat(app->out, "\nSkipped (off in Settings >\nFull check setup):\n");
+            if(!st->full_info) furi_string_cat(app->out, "- Card info\n");
+            if(!st->full_space) furi_string_cat(app->out, "- Space usage\n");
+            if(!st->full_apps) furi_string_cat(app->out, "- App check\n");
+            if(fake_off)
+                furi_string_cat(
+                    app->out,
+                    "- Fake capacity test\n  (off by default, as it\n  writes to the card. A\n  fake card can still\n  score well without it)\n");
+            if(!st->full_scan) furi_string_cat(app->out, "- Read scan\n");
+            if(!st->full_speed) furi_string_cat(app->out, "- Speed test\n");
+        }
+        furi_string_cat(app->out, "\n");
         memset(app->m, 0, sizeof(app->m));
         app->m[0] = score;
         app->bar_on = bar_on;
@@ -2501,7 +2542,7 @@ static bool browse_input(InputEvent* e, void* ctx) {
 /* ---------- settings ---------- */
 
 static const char* const on_off[] = {"Off", "On"};
-static const char* const probe_modes[] = {"Quick", "Deep", "Skip"};
+static const char* const fake_modes[] = {"Off", "Quick", "Deep"};
 
 static void set_vibro(VariableItem* it) {
     App* app = variable_item_get_context(it);
@@ -2524,11 +2565,54 @@ static void set_splash(VariableItem* it) {
     variable_item_set_current_value_text(it, on_off[i]);
 }
 
-static void set_full_probe(VariableItem* it) {
+static void set_full_fake(VariableItem* it) {
     App* app = variable_item_get_context(it);
     uint8_t i = variable_item_get_current_value_index(it);
-    app->settings.full_probe = i;
-    variable_item_set_current_value_text(it, probe_modes[i]);
+    app->settings.full_fake = i;
+    variable_item_set_current_value_text(it, fake_modes[i]);
+}
+
+#define FULL_TOGGLE(fn, field)                                 \
+    static void fn(VariableItem* it) {                         \
+        App* app = variable_item_get_context(it);              \
+        uint8_t i = variable_item_get_current_value_index(it); \
+        app->settings.field = i;                               \
+        variable_item_set_current_value_text(it, on_off[i]);   \
+    }
+FULL_TOGGLE(set_full_info, full_info)
+FULL_TOGGLE(set_full_space, full_space)
+FULL_TOGGLE(set_full_apps, full_apps)
+FULL_TOGGLE(set_full_scan, full_scan)
+FULL_TOGGLE(set_full_speed, full_speed)
+
+static void add_toggle(
+    VariableItemList* l,
+    const char* label,
+    bool value,
+    VariableItemChangeCallback cb,
+    App* app) {
+    VariableItem* it = variable_item_list_add(l, label, 2, cb, app);
+    variable_item_set_current_value_index(it, value);
+    variable_item_set_current_value_text(it, on_off[value]);
+}
+
+// Which checks Full check runs. The fake test writes to the card, so it is off
+// until the user turns it on here.
+static void full_setup_build(App* app) {
+    VariableItemList* l = app->full_list;
+    VariableItem* it = variable_item_list_add(l, "Fake test(write)", 3, set_full_fake, app);
+    variable_item_set_current_value_index(it, app->settings.full_fake);
+    variable_item_set_current_value_text(it, fake_modes[app->settings.full_fake]);
+    add_toggle(l, "Card info", app->settings.full_info, set_full_info, app);
+    add_toggle(l, "Space usage", app->settings.full_space, set_full_space, app);
+    add_toggle(l, "App check", app->settings.full_apps, set_full_apps, app);
+    add_toggle(l, "Read scan", app->settings.full_scan, set_full_scan, app);
+    add_toggle(l, "Speed test", app->settings.full_speed, set_full_speed, app);
+}
+
+static void settings_enter(void* ctx, uint32_t index) {
+    App* app = ctx;
+    if(index == 3) switch_view(app, ViewFullSetup);
 }
 
 static void settings_build(App* app) {
@@ -2543,9 +2627,9 @@ static void settings_build(App* app) {
     it = variable_item_list_add(l, "Splash screen", 2, set_splash, app);
     variable_item_set_current_value_index(it, app->settings.splash);
     variable_item_set_current_value_text(it, on_off[app->settings.splash]);
-    it = variable_item_list_add(l, "Full check fake", 3, set_full_probe, app);
-    variable_item_set_current_value_index(it, app->settings.full_probe);
-    variable_item_set_current_value_text(it, probe_modes[app->settings.full_probe]);
+    it = variable_item_list_add(l, "Full check setup", 1, NULL, app);
+    variable_item_set_current_value_text(it, "OK >");
+    variable_item_list_set_enter_callback(l, settings_enter, app);
 }
 
 /* ---------- main menu ---------- */
@@ -2585,13 +2669,17 @@ static void menu_select(App* app, TestId id) {
         dialog_ex_set_center_button_text(app->confirm, "Quick");
         break;
     case TestAll:
-        if(app->settings.full_probe == 2)
-            start_test(app, TestAll);
+        if(!app->settings.full_fake)
+            ask(app,
+                id,
+                test_title(id),
+                "Fake test is OFF.\nTurn it on in\nSettings > Full check",
+                "Start");
         else
             ask(app,
                 id,
                 test_title(id),
-                "Writes tiny spots,\nputs them back.\nKeep card in!",
+                "Fake test is on:\nwrites tiny spots,\nputs them back.",
                 "Start");
         break;
     case TestClearReports:
@@ -2953,6 +3041,14 @@ static uint32_t prev_settings(void* ctx) {
     return ViewMenu;
 }
 
+static uint32_t prev_full_setup(void* ctx) {
+    UNUSED(ctx);
+    App* app = g_app;
+    settings_save(app);
+    app->current = ViewSettings;
+    return ViewSettings;
+}
+
 static uint32_t prev_exit(void* ctx) {
     UNUSED(ctx);
     return VIEW_NONE;
@@ -3021,6 +3117,10 @@ int32_t sd_health_app(void* p) {
     view_set_previous_callback(variable_item_list_get_view(app->settings_list), prev_settings);
     view_dispatcher_add_view(
         app->vd, ViewSettings, variable_item_list_get_view(app->settings_list));
+    app->full_list = variable_item_list_alloc();
+    full_setup_build(app);
+    view_set_previous_callback(variable_item_list_get_view(app->full_list), prev_full_setup);
+    view_dispatcher_add_view(app->vd, ViewFullSetup, variable_item_list_get_view(app->full_list));
 
     app->browse = make_view(app, sizeof(BrowseModel), browse_draw, browse_input);
     with_view_model(app->browse, BrowseModel * m, { m->app = app; }, false);
@@ -3046,6 +3146,8 @@ int32_t sd_health_app(void* p) {
     view_dispatcher_remove_view(app->vd, ViewSettings);
     view_dispatcher_remove_view(app->vd, ViewBrowse);
     variable_item_list_free(app->settings_list);
+    view_dispatcher_remove_view(app->vd, ViewFullSetup);
+    variable_item_list_free(app->full_list);
     view_free(app->browse);
     while(app->depth >= 0)
         browse_free_level(&app->levels[app->depth--]);

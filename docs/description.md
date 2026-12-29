@@ -6,7 +6,7 @@ Made by NoFussIT (https://nofussit.co.za).
 
 ## Checks
 
-- **Full check**: runs every check in a row and gives the card a health score out of 100 with a grade from A to F.
+- **Full check**: runs the checks in a row and gives the card a health score out of 100 with a grade from A to F. Choose which checks it runs in Settings, Full check setup. The fake capacity test is off by default because it writes to the card, and Full check warns you while it is off.
 - **Card info**: maker, product name, serial number, date, size and format, plus warning signs of a fake card. Also shows firmware version and free RAM.
 - **Space usage**: biggest folders and files, space lost to cluster size, and the best size for a replacement card.
 - **Browse space**: open any folder to see how much space each item inside it uses, biggest first.
@@ -22,7 +22,7 @@ Made by NoFussIT (https://nofussit.co.za).
 - **Share by NFC**: the Flipper acts as an NFC tag holding the summary. Hold a phone to its back to read it.
 - The full summary is also saved to apps_data/sd_health/summary.txt, which the Flipper mobile app can share over Bluetooth.
 
-Each result opens on a summary screen and the LED flashes green, yellow or red. Press Details for the full report. Results are saved to apps_data/sd_health/report.txt. Vibration, LED, splash screen and the fake test inside Full check can be changed in Settings.
+Each result opens on a summary screen and the LED flashes green, yellow or red. Press Details for the full report. Results are saved to apps_data/sd_health/report.txt. Vibration, LED and the splash screen can be changed in Settings.
 
 ## About the fake capacity test
 
