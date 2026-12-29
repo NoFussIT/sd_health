@@ -1,20 +1,28 @@
 # SD Card Health
 
-Check your Flipper's SD card. Find fake cards, see what uses your space, find broken apps and test speed.
+Check your Flipper's SD card. Find fake cards, see what uses your space, find broken apps, test speed and share the results with your phone.
 
 Made by NoFussIT (https://nofussit.co.za).
 
 ## Checks
 
+- **Full check**: runs every check in a row and gives the card a health score out of 100 with a grade from A to F.
 - **Card info**: maker, product name, serial number, date, size and format, plus warning signs of a fake card. Also shows firmware version and free RAM.
 - **Space usage**: biggest folders and files, space lost to cluster size, and the best size for a replacement card.
+- **Browse space**: open any folder to see how much space each item inside it uses, biggest first.
 - **App check**: finds apps that are corrupt, outdated (they ask for an update), or need newer firmware.
-- **Fake capacity test**: finds the card's real size. It writes a marker to about 95 small spots across the card, reads them back, then restores the original data and checks it.
+- **Fake capacity test**: finds the card's real size. Quick mode tests about 95 small spots across the card, Deep mode about 380. Each spot is backed up, marked, read back, then restored and checked.
 - **Read scan**: reads 1024 spots across the whole card and times each one. Read-only.
-- **Speed test**: writes, reads back and deletes a 4 MB test file.
-- **Full check**: runs every check in a row.
+- **Speed test**: writes, reads back and deletes a 4 MB test file, then times random 4 KB reads.
 
-Each result opens on a summary screen. Press Details for the full report. Results are saved to apps_data/sd_health/report.txt.
+## History and sharing
+
+- **Card history**: every result is remembered per card, with score and speed trends, so you can spot a card that is wearing out.
+- **Share by QR code**: shows a short summary for any phone camera to scan.
+- **Share by NFC**: the Flipper acts as an NFC tag holding the summary. Hold a phone to its back to read it.
+- The full summary is also saved to apps_data/sd_health/summary.txt, which the Flipper mobile app can share over Bluetooth.
+
+Each result opens on a summary screen and the LED flashes green, yellow or red. Press Details for the full report. Results are saved to apps_data/sd_health/report.txt. Vibration, LED, splash screen and the fake test inside Full check can be changed in Settings.
 
 ## About the fake capacity test
 

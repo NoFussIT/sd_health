@@ -17,6 +17,7 @@
 #include <gui/elements.h>
 #include <gui/modules/text_box.h>
 #include <gui/modules/dialog_ex.h>
+#include <gui/modules/variable_item_list.h>
 #include <storage/storage.h>
 #include <toolbox/dir_walk.h>
 #include <notification/notification_messages.h>
@@ -24,19 +25,33 @@
 #include <loader/firmware_api/firmware_api.h>
 #include <stdarg.h>
 #include "sd_health_icons.h"
+#include "lib/qrcodegen/qrcodegen.h"
+#include <nfc/nfc.h>
+#include <nfc/nfc_listener.h>
+#include <nfc/protocols/mf_ultralight/mf_ultralight.h>
 
-#define APP_VERSION "1.1"
+#define APP_VERSION "1.0"
 
-#define SECTOR       512u
-#define PROBE_POINTS 48
-#define SCAN_POINTS  1024
-#define SCAN_SECTORS 8
-#define SPEED_BYTES  (4u * 1024u * 1024u)
-#define SPEED_CHUNK  (16u * 1024u)
-#define MARK_MAGIC   0x48445348u
-#define REPORT_DIR   EXT_PATH("apps_data/sd_health")
-#define REPORT_PATH  REPORT_DIR "/report.txt"
-#define SPEED_PATH   REPORT_DIR "/speed.tmp"
+#define SECTOR        512u
+#define PROBE_POINTS  48
+#define SCAN_POINTS   1024
+#define SCAN_SECTORS  8
+#define SPEED_BYTES   (4u * 1024u * 1024u)
+#define SPEED_CHUNK   (16u * 1024u)
+#define MARK_MAGIC    0x48445348u
+#define REPORT_DIR    EXT_PATH("apps_data/sd_health")
+#define REPORT_PATH   REPORT_DIR "/report.txt"
+#define SPEED_PATH    REPORT_DIR "/speed.tmp"
+#define HISTORY_PATH  REPORT_DIR "/history.txt"
+#define SETTINGS_PATH REPORT_DIR "/settings.txt"
+#define DEEP_POINTS   192
+#define RANDOM_READS  256
+#define BR_MAX        48
+#define BR_DEPTH      8
+#define MENU_ROWS     4
+#define SUMMARY_PATH  REPORT_DIR "/summary.txt"
+#define QR_MAX_VER    10
+#define NFC_TEXT_MAX  860
 
 typedef enum {
     ViewSplash,
@@ -46,6 +61,10 @@ typedef enum {
     ViewConfirm,
     ViewSummary,
     ViewAbout,
+    ViewSettings,
+    ViewBrowse,
+    ViewQr,
+    ViewNfc,
 } ViewId;
 
 typedef enum {
@@ -67,6 +86,11 @@ typedef enum {
     TestShowReport,
     TestClearReports,
     TestAbout,
+    TestBrowse,
+    TestHistory,
+    TestSettings,
+    TestShareQr,
+    TestShareNfc,
 } TestId;
 
 typedef enum {
@@ -74,7 +98,32 @@ typedef enum {
     EvtStartProbe,
     EvtStartAll,
     EvtClearReports,
+    EvtStartProbeDeep,
 } CustomEvt;
+
+typedef struct {
+    bool vibro;
+    bool led;
+    bool splash;
+    uint8_t full_probe; // fake test inside Full check: 0 quick, 1 deep, 2 skip
+} Settings;
+
+// One row in the space browser
+typedef struct {
+    char name[40];
+    uint64_t size;
+    uint32_t files;
+    bool dir;
+} BrEntry;
+
+typedef struct {
+    char path[128];
+    BrEntry* e;
+    uint16_t n;
+    uint16_t sel;
+    uint16_t top;
+    uint64_t total;
+} BrLevel;
 
 typedef struct {
     char title[24];
@@ -127,6 +176,32 @@ typedef struct {
     TestId pending; // which test the confirm dialog will start
     volatile bool cancel;
     int fake_state; // -1 not tested, 0 genuine, 1 fake / bad
+    Settings settings;
+    VariableItemList* settings_list;
+    View* browse;
+    View* qr_view;
+    View* nfc_view;
+    bool probe_deep;
+    int score; // Full check score, -1 when none
+    int32_t m[3]; // numbers from the last test, kept in card history
+    char card_serial[12];
+    char card_product[8];
+    // space browser
+    BrLevel levels[BR_DEPTH];
+    int depth; // index of the open level, -1 when none
+    char browse_target[128];
+    uint32_t browse_expect; // files expected in the folder being opened, 0 = root
+    BrLevel pending_level; // filled by the worker
+    // sharing
+    uint8_t* qr; // encoded QR code, NULL when none
+    Nfc* nfc;
+    NfcListener* nfc_listener;
+    MfUltralightData* nfc_data;
+    uint16_t share_len;
+    uint8_t nfc_frame;
+    BrEntry* root_cache; // top level from the last Space usage run
+    uint16_t root_cache_n;
+    uint64_t root_cache_total;
 } App;
 
 /* ---------- small helpers ---------- */
@@ -237,6 +312,96 @@ static void report_append(App* app, const char* title, FuriString* body) {
         furi_string_cat(s, "\n");
         storage_file_write(f, furi_string_get_cstr(s), furi_string_size(s));
         furi_string_free(s);
+    }
+    storage_file_close(f);
+    storage_file_free(f);
+}
+
+/* ---------- settings ---------- */
+
+static void settings_load(App* app) {
+    app->settings = (Settings){.vibro = true, .led = true, .splash = true, .full_probe = 0};
+    File* f = storage_file_alloc(app->storage);
+    if(storage_file_open(f, SETTINGS_PATH, FSAM_READ, FSOM_OPEN_EXISTING)) {
+        char buf[96] = {0};
+        storage_file_read(f, buf, sizeof(buf) - 1);
+        char* v;
+        if((v = strstr(buf, "vibro="))) app->settings.vibro = v[6] == '1';
+        if((v = strstr(buf, "led="))) app->settings.led = v[4] == '1';
+        if((v = strstr(buf, "splash="))) app->settings.splash = v[7] == '1';
+        if((v = strstr(buf, "fullprobe=")) && v[10] >= '0' && v[10] <= '2')
+            app->settings.full_probe = v[10] - '0';
+    }
+    storage_file_close(f);
+    storage_file_free(f);
+}
+
+static void settings_save(App* app) {
+    storage_simply_mkdir(app->storage, EXT_PATH("apps_data"));
+    storage_simply_mkdir(app->storage, REPORT_DIR);
+    File* f = storage_file_alloc(app->storage);
+    if(storage_file_open(f, SETTINGS_PATH, FSAM_WRITE, FSOM_CREATE_ALWAYS)) {
+        char buf[96];
+        int n = snprintf(
+            buf,
+            sizeof(buf),
+            "vibro=%d\nled=%d\nsplash=%d\nfullprobe=%d\n",
+            app->settings.vibro,
+            app->settings.led,
+            app->settings.splash,
+            app->settings.full_probe);
+        storage_file_write(f, buf, n);
+    }
+    storage_file_close(f);
+    storage_file_free(f);
+}
+
+/* ---------- card history ---------- */
+
+// Remember which card is in, so history entries can be matched to it
+static void read_card_id(App* app) {
+    FuriHalSdInfo hi = {0};
+    if(furi_hal_sd_info(&hi) == FuriStatusOk) {
+        snprintf(
+            app->card_serial,
+            sizeof(app->card_serial),
+            "%08lX",
+            (unsigned long)hi.product_serial_number);
+        snprintf(app->card_product, sizeof(app->card_product), "%s", hi.product_name);
+    } else {
+        snprintf(app->card_serial, sizeof(app->card_serial), "unknown");
+        app->card_product[0] = 0;
+    }
+}
+
+// One line per result: date;serial;product;test;verdict;headline;m1;m2;m3
+static void history_append(App* app, const char* test) {
+    DateTime dt;
+    furi_hal_rtc_get_datetime(&dt);
+    storage_simply_mkdir(app->storage, EXT_PATH("apps_data"));
+    storage_simply_mkdir(app->storage, REPORT_DIR);
+    File* f = storage_file_alloc(app->storage);
+    if(storage_file_open(f, HISTORY_PATH, FSAM_WRITE, FSOM_OPEN_APPEND)) {
+        char line[160];
+        int n = snprintf(
+            line,
+            sizeof(line),
+            "%04u-%02u-%02u %02u:%02u;%s;%s;%s;%d;%s;%ld;%ld;%ld\n",
+            dt.year,
+            dt.month,
+            dt.day,
+            dt.hour,
+            dt.minute,
+            app->card_serial,
+            app->card_product,
+            test,
+            (int)app->verdict,
+            app->headline,
+            (long)app->m[0],
+            (long)app->m[1],
+            (long)app->m[2]);
+        if(n > 0)
+            storage_file_write(f, line, (size_t)n < sizeof(line) ? (size_t)n : sizeof(line) - 1);
     }
     storage_file_close(f);
     storage_file_free(f);
@@ -395,6 +560,33 @@ done:
     return r;
 }
 
+// Run probe_pass over any number of spots, PROBE_POINTS at a time, so RAM use
+// stays small. Returns true if the user stopped the test.
+static bool probe_batches(
+    App* app,
+    const uint32_t* smp,
+    uint8_t* st,
+    int n,
+    uint32_t total,
+    uint32_t nonce,
+    uint8_t p0,
+    uint8_t p1,
+    const char* title,
+    uint32_t* io,
+    uint32_t* rfail) {
+    for(int off = 0; off < n; off += PROBE_POINTS) {
+        int cnt = n - off < PROBE_POINTS ? n - off : PROBE_POINTS;
+        uint8_t bp0 = p0 + (uint8_t)((uint32_t)(p1 - p0) * off / n);
+        uint8_t bp1 = p0 + (uint8_t)((uint32_t)(p1 - p0) * (off + cnt) / n);
+        PassResult r = probe_pass(
+            app, smp + off, st + off, cnt, total, nonce ^ (uint32_t)off, bp0, bp1, title);
+        *io += r.io_errors;
+        *rfail += r.restore_fail;
+        if(r.aborted) return true;
+    }
+    return false;
+}
+
 /* ---------- tests ---------- */
 
 static void test_info(App* app, FuriString* o) {
@@ -470,6 +662,8 @@ static void test_info(App* app, FuriString* o) {
     else
         set_verdict(
             app, VerdictGood, "No warning signs", "%s\n%s card", mfr_name(hi.manufacturer_id), b);
+    app->m[0] = (int32_t)(hi.capacity / 1000000ull);
+    app->m[1] = warn;
     furi_string_cat(
         o,
         "\nRun 'Fake capacity test'\nto be sure, and 'Space\nusage' to see what size\nto replace it with.\n");
@@ -735,6 +929,37 @@ static void test_space(App* app, FuriString* o) {
         o,
         "Buy a known brand\n(SanDisk, Samsung,\nKingston) from a proper\nshop. Flipper takes up\nto 256 GB, FAT32 or\nexFAT.\n");
 
+    app->m[0] = (int32_t)(data / 1000000ull);
+    app->m[1] = (int32_t)(used / 1000000ull);
+    app->m[2] = (int32_t)rec_gb;
+    furi_string_cat(o, "\nTip: 'Browse space' opens\nthese folders one by one.\n");
+
+    // Keep the top level so 'Browse space' opens instantly
+    if(!app->cancel && walk_ok) {
+        free(app->root_cache);
+        app->root_cache = malloc(sizeof(BrEntry) * (ntop ? ntop : 1));
+        app->root_cache_n = 0;
+        app->root_cache_total = 0;
+        for(int i = 0; i < ntop; i++) {
+            BrEntry* be = &app->root_cache[app->root_cache_n++];
+            snprintf(be->name, sizeof(be->name), "%s", top[i].name);
+            be->size = top[i].data;
+            be->files = top[i].files;
+            be->dir = strcmp(top[i].name, "(loose files)") != 0;
+            app->root_cache_total += top[i].data;
+        }
+        // biggest first by data size
+        for(int i = 1; i < app->root_cache_n; i++) {
+            BrEntry t = app->root_cache[i];
+            int j = i - 1;
+            while(j >= 0 && app->root_cache[j].size < t.size) {
+                app->root_cache[j + 1] = app->root_cache[j];
+                j--;
+            }
+            app->root_cache[j + 1] = t;
+        }
+    }
+
     for(int i = 0; i < BIG_MAX; i++)
         furi_string_free(big[i]);
     free(top);
@@ -835,6 +1060,8 @@ static void test_apps(App* app, FuriString* o) {
     furi_string_free(path);
 
     uint32_t bad = corrupt + old + newer + other;
+    app->m[0] = (int32_t)total;
+    app->m[1] = (int32_t)bad;
     if(bad)
         set_verdict(
             app,
@@ -871,6 +1098,7 @@ static void test_probe(App* app, FuriString* o) {
     const char* title = "Fake capacity test";
     FuriHalSdInfo hi = {0};
     char a[24], b[24];
+    if(app->probe_deep) title = "Deep fake test";
 
     set_progress(app, title, "Reading card info", 0);
     if(furi_hal_sd_info(&hi) != FuriStatusOk || hi.logical_block_count < 4096) {
@@ -891,22 +1119,20 @@ static void test_probe(App* app, FuriString* o) {
         return;
     }
 
+    const int npts = app->probe_deep ? DEEP_POINTS : npts;
     uint32_t nonce = furi_hal_random_get();
-    uint32_t* smp = malloc(sizeof(uint32_t) * PROBE_POINTS);
-    uint8_t* st = malloc(PROBE_POINTS);
+    uint32_t* smp = malloc(sizeof(uint32_t) * npts);
+    uint8_t* st = malloc(npts);
     uint32_t io = 0, rfail = 0;
 
     // Pass 1: evenly over the whole card
-    for(int i = 0; i < PROBE_POINTS; i++)
-        smp[i] = (uint32_t)((uint64_t)(total - 2) * (uint32_t)(i + 1) / PROBE_POINTS);
-    PassResult r1 = probe_pass(app, smp, st, PROBE_POINTS, total, nonce, 3, 50, title);
-    io += r1.io_errors;
-    rfail += r1.restore_fail;
-    bool aborted = r1.aborted;
+    for(int i = 0; i < npts; i++)
+        smp[i] = (uint32_t)((uint64_t)(total - 2) * (uint32_t)(i + 1) / npts);
+    bool aborted = probe_batches(app, smp, st, npts, total, nonce, 3, 50, title, &io, &rfail);
 
     int first_bad = -1, bad = 0;
     uint32_t last_ok = 0;
-    for(int i = 0; i < PROBE_POINTS && !aborted; i++) {
+    for(int i = 0; i < npts && !aborted; i++) {
         if(st[i] != StOk) {
             bad++;
             if(first_bad < 0) first_bad = i;
@@ -915,28 +1141,29 @@ static void test_probe(App* app, FuriString* o) {
         }
     }
     // Failures only at the end = fake capacity; scattered = damaged card
-    bool tail_only = first_bad >= 0 && bad == PROBE_POINTS - first_bad;
+    bool tail_only = first_bad >= 0 && bad == npts - first_bad;
     uint32_t est_ok = last_ok;
 
     // Pass 2: zoom in between the last good and first bad spot
     if(!aborted && tail_only) {
         uint32_t lo = last_ok ? last_ok : 2048;
         uint32_t hi_s = smp[first_bad];
-        if(hi_s > lo + PROBE_POINTS) {
+        if(hi_s > lo + (uint32_t)npts) {
             int n = 0;
-            for(int i = 1; i < PROBE_POINTS; i++) {
-                uint32_t s = lo + (uint32_t)((uint64_t)(hi_s - lo) * (uint32_t)i / PROBE_POINTS);
+            for(int i = 1; i < npts; i++) {
+                uint32_t s = lo + (uint32_t)((uint64_t)(hi_s - lo) * (uint32_t)i / npts);
                 if(s + 1 < total) smp[n++] = s;
             }
-            PassResult r2 = probe_pass(app, smp, st, n, total, nonce ^ 0xA5A5A5A5u, 50, 96, title);
-            io += r2.io_errors;
-            rfail += r2.restore_fail;
-            if(!r2.aborted) {
+            uint8_t* st2 = malloc(npts);
+            bool a2 = probe_batches(
+                app, smp, st2, n, total, nonce ^ 0xA5A5A5A5u, 50, 96, title, &io, &rfail);
+            if(!a2) {
                 for(int i = 0; i < n; i++) {
-                    if(st[i] != StOk) break;
+                    if(st2[i] != StOk) break;
                     est_ok = smp[i];
                 }
             }
+            free(st2);
         }
     }
 
@@ -945,7 +1172,8 @@ static void test_probe(App* app, FuriString* o) {
 
     fmt_size(a, sizeof(a), hi.capacity);
     if(aborted) {
-        furi_string_cat(o, "Stopped before any data\nwas written. Nothing\nwas changed.\n");
+        furi_string_cat(
+            o, "Test stopped. Any spots\nalready tested were put\nback. Nothing changed.\n");
         set_verdict(
             app,
             io ? VerdictBad : VerdictInfo,
@@ -959,15 +1187,18 @@ static void test_probe(App* app, FuriString* o) {
         furi_string_cat_printf(
             o,
             "RESULT: GENUINE\n\nAll %d test spots across\nthe full %s held\ntheir data.\n",
-            PROBE_POINTS,
+            npts,
             a);
         set_verdict(app, VerdictGood, "Genuine card", "Full %s\nholds data fine", a);
+        app->m[0] = (int32_t)(hi.capacity / 1000000ull);
     } else if(tail_only) {
         app->fake_state = 1;
         fmt_size(b, sizeof(b), (uint64_t)(est_ok + 1) * SECTOR);
         furi_string_cat_printf(
             o, "RESULT: FAKE CARD\n\nCard claims: %s\nReally holds: ~%s\n\n", a, b);
         set_verdict(app, VerdictBad, "FAKE card", "Claims %s\nreally ~%s", a, b);
+        app->m[0] = (int32_t)((uint64_t)(est_ok + 1) * SECTOR / 1000000ull);
+        app->m[1] = bad;
         furi_string_cat(
             o,
             "Data stored past that\npoint is lost or\noverwrites older files,\nso apps turn up corrupt.\n\nReplace the card with a\nknown brand from a\nproper shop.\n");
@@ -977,17 +1208,12 @@ static void test_probe(App* app, FuriString* o) {
             o,
             "RESULT: DAMAGED CARD\n\n%d of %d test spots\nfailed, spread across\nthe card. It is failing.\nReplace it.\n",
             bad,
-            PROBE_POINTS);
+            npts);
         set_verdict(
-            app,
-            VerdictBad,
-            "Damaged card",
-            "%d of %d spots failed\nReplace it",
-            bad,
-            PROBE_POINTS);
+            app, VerdictBad, "Damaged card", "%d of %d spots failed\nReplace it", bad, npts);
     }
     if(!aborted) {
-        furi_string_cat_printf(o, "\nDetail: %d/%d spots failed", bad, PROBE_POINTS);
+        furi_string_cat_printf(o, "\nDetail: %d/%d spots failed", bad, npts);
         if(io) furi_string_cat_printf(o, ",\n%lu I/O errors", (unsigned long)io);
         furi_string_cat(o, "\n");
         if(rfail)
@@ -1052,6 +1278,9 @@ static void test_scan(App* app, FuriString* o) {
     free(buf);
 
     uint32_t good = done - errs;
+    app->m[0] = (int32_t)(good ? tsum / good : 0);
+    app->m[1] = (int32_t)errs;
+    app->m[2] = (int32_t)tmax;
     if(errs)
         set_verdict(
             app,
@@ -1128,7 +1357,7 @@ static void test_speed(App* app, FuriString* o) {
                 "Writing %lu/%lu KB",
                 (unsigned long)((c + 1) * 16),
                 (unsigned long)(chunks * 16));
-            set_progress(app, title, line, (uint8_t)(c * 50 / chunks));
+            set_progress(app, title, line, (uint8_t)(c * 45 / chunks));
         }
         storage_file_sync(f);
         wms = furi_get_tick() - t0;
@@ -1155,9 +1384,33 @@ static void test_speed(App* app, FuriString* o) {
                 "Reading %lu/%lu KB",
                 (unsigned long)((c + 1) * 16),
                 (unsigned long)(chunks * 16));
-            set_progress(app, title, line, (uint8_t)(50 + c * 50 / chunks));
+            set_progress(app, title, line, (uint8_t)(45 + c * 45 / chunks));
         }
         rms = furi_get_tick() - t0;
+    }
+    storage_file_close(f);
+
+    // Random 4 KB reads: closer to how apps and files really load
+    uint32_t rnd_ms = 0, rnd_done = 0;
+    if(w_ok && !app->cancel && storage_file_open(f, SPEED_PATH, FSAM_READ, FSOM_OPEN_EXISTING)) {
+        const uint32_t blocks = SPEED_BYTES / 4096;
+        uint32_t t0 = furi_get_tick();
+        for(uint32_t i = 0; i < RANDOM_READS && !app->cancel; i++) {
+            uint32_t blk = furi_hal_random_get() % blocks;
+            if(!storage_file_seek(f, blk * 4096, true)) continue;
+            if(storage_file_read(f, buf, 4096) != 4096) {
+                rbad++;
+                continue;
+            }
+            if(*(uint32_t*)buf != ((blk * 4096) ^ 0x5A5AA5A5u)) rbad++;
+            rnd_done++;
+            if((i & 15) == 0) {
+                snprintf(
+                    line, sizeof(line), "Random reads %lu/%u", (unsigned long)i, RANDOM_READS);
+                set_progress(app, title, line, (uint8_t)(90 + i * 10 / RANDOM_READS));
+            }
+        }
+        rnd_ms = furi_get_tick() - t0;
     }
     storage_file_close(f);
     storage_file_free(f);
@@ -1175,6 +1428,10 @@ static void test_speed(App* app, FuriString* o) {
         return;
     }
     uint32_t kb = SPEED_BYTES / 1024;
+    uint32_t iops = rnd_ms ? rnd_done * 1000 / rnd_ms : 0;
+    app->m[0] = (int32_t)(wms ? kb * 1000 / wms : 0);
+    app->m[1] = (int32_t)(rms ? kb * 1000 / rms : 0);
+    app->m[2] = (int32_t)iops;
     if(wbad || rbad)
         set_verdict(
             app,
@@ -1188,13 +1445,20 @@ static void test_speed(App* app, FuriString* o) {
             app,
             VerdictGood,
             "Speed OK",
-            "Write %lu KB/s\nRead %lu KB/s",
+            "W %lu / R %lu KB/s\nRandom 4K: %lu reads/s",
             (unsigned long)(wms ? kb * 1000 / wms : 0),
-            (unsigned long)(rms ? kb * 1000 / rms : 0));
+            (unsigned long)(rms ? kb * 1000 / rms : 0),
+            (unsigned long)iops);
     furi_string_cat_printf(o, "%s\n\n", (wbad || rbad) ? "RESULT: DATA ERRORS" : "RESULT: OK");
     furi_string_cat_printf(o, "Test file: %lu KB\n", (unsigned long)kb);
     if(wms) furi_string_cat_printf(o, "Write: %lu KB/s\n", (unsigned long)(kb * 1000 / wms));
     if(rms) furi_string_cat_printf(o, "Read:  %lu KB/s\n", (unsigned long)(kb * 1000 / rms));
+    if(rnd_ms)
+        furi_string_cat_printf(
+            o,
+            "Random 4K reads:\n  %lu reads/s (%lu KB/s)\n",
+            (unsigned long)iops,
+            (unsigned long)(iops * 4));
     furi_string_cat_printf(
         o, "Write errors: %lu\nData mismatches: %lu\n", (unsigned long)wbad, (unsigned long)rbad);
     furi_string_cat(o, "\nThe Flipper's SD link\ntops out near 1 MB/s.\n");
@@ -1290,9 +1554,19 @@ static const char* test_title(TestId t) {
     case TestShowReport:
         return "Saved reports";
     case TestClearReports:
-        return "Clear reports";
+        return "Clear saved data";
     case TestAbout:
         return "About";
+    case TestBrowse:
+        return "Browse space";
+    case TestHistory:
+        return "Card history";
+    case TestSettings:
+        return "Settings";
+    case TestShareQr:
+        return "Share by QR code";
+    case TestShareNfc:
+        return "Share by NFC";
     default:
         return "";
     }
@@ -1302,6 +1576,7 @@ static void run_one(App* app, TestId t, FuriString* body) {
     app->verdict = VerdictNone;
     app->headline[0] = 0;
     app->subline[0] = 0;
+    memset(app->m, 0, sizeof(app->m));
     if(t == TestInfo) test_info(app, body);
     if(t == TestSpace) test_space(app, body);
     if(t == TestApps) test_apps(app, body);
@@ -1310,38 +1585,199 @@ static void run_one(App* app, TestId t, FuriString* body) {
     if(t == TestSpeed) test_speed(app, body);
 }
 
+// Points taken off the 100-point health score for each kind of problem
+static int score_penalty(TestId t, Verdict v, const int32_t* m) {
+    switch(t) {
+    case TestInfo:
+        return v == VerdictBad ? 20 : v == VerdictWarn ? 15 : 0;
+    case TestApps:
+        if(v == VerdictBad) return m[1] * 5 > 25 ? 25 : (int)m[1] * 5;
+        return 0;
+    case TestProbe:
+        return v == VerdictBad ? 60 : 0;
+    case TestScan:
+        return v == VerdictBad ? 40 : v == VerdictWarn ? 10 : 0;
+    case TestSpeed:
+        return v == VerdictBad ? 30 : 0;
+    default:
+        return 0;
+    }
+}
+
+static char score_grade(int s) {
+    return s >= 90 ? 'A' : s >= 75 ? 'B' : s >= 60 ? 'C' : s >= 40 ? 'D' : 'F';
+}
+
+// Walk one folder and total up each item inside it, for the space browser
+static void browse_walk(App* app) {
+    BrLevel* L = &app->pending_level;
+    memset(L, 0, sizeof(*L));
+    snprintf(L->path, sizeof(L->path), "%s", app->browse_target);
+    L->e = malloc(sizeof(BrEntry) * BR_MAX);
+    const size_t plen = strlen(L->path);
+    uint64_t other_size = 0;
+    uint32_t other_files = 0, count = 0;
+    bool other = false;
+    char line[40];
+
+    DirWalk* dw = dir_walk_alloc(app->storage);
+    dir_walk_set_recursive(dw, true);
+    FuriString* path = furi_string_alloc();
+    FileInfo fi;
+    if(dir_walk_open(dw, L->path)) {
+        while(!app->cancel && dir_walk_read(dw, path, &fi) == DirWalkOK) {
+            const char* p = furi_string_get_cstr(path);
+            if(strncmp(p, L->path, plen) != 0 || p[plen] != '/') continue;
+            const char* rel = p + plen + 1;
+            char name[40];
+            size_t k = 0;
+            while(rel[k] && rel[k] != '/' && k < sizeof(name) - 1) {
+                name[k] = rel[k];
+                k++;
+            }
+            name[k] = 0;
+            bool truncated = rel[k] != 0 && rel[k] != '/';
+            bool direct = rel[k] == 0;
+            bool is_dir = file_info_is_dir(&fi);
+
+            BrEntry* e = NULL;
+            for(uint16_t i = 0; i < L->n; i++) {
+                if(!strcmp(L->e[i].name, name)) {
+                    e = &L->e[i];
+                    break;
+                }
+            }
+            if(!e) {
+                if(L->n < BR_MAX - 1) {
+                    e = &L->e[L->n++];
+                    memset(e, 0, sizeof(*e));
+                    snprintf(e->name, sizeof(e->name), "%s", name);
+                    e->dir = (direct ? is_dir : true) && !truncated;
+                } else {
+                    other = true;
+                }
+            }
+            if(!is_dir) {
+                count++;
+                L->total += fi.size;
+                if(e) {
+                    e->size += fi.size;
+                    e->files++;
+                } else {
+                    other_size += fi.size;
+                    other_files++;
+                }
+                if((count & 63) == 0) {
+                    snprintf(line, sizeof(line), "%lu files", (unsigned long)count);
+                    uint32_t pct = app->browse_expect ? count * 100 / app->browse_expect : 0;
+                    set_progress(app, NULL, line, (uint8_t)(pct > 99 ? 99 : pct));
+                }
+            }
+        }
+    }
+    dir_walk_close(dw);
+    dir_walk_free(dw);
+    furi_string_free(path);
+
+    if(other) {
+        BrEntry* e = &L->e[L->n++];
+        snprintf(e->name, sizeof(e->name), "(other items)");
+        e->size = other_size;
+        e->files = other_files;
+        e->dir = false;
+    }
+    for(int i = 1; i < L->n; i++) { // biggest first
+        BrEntry t = L->e[i];
+        int j = i - 1;
+        while(j >= 0 && L->e[j].size < t.size) {
+            L->e[j + 1] = L->e[j];
+            j--;
+        }
+        L->e[j + 1] = t;
+    }
+}
+
+// Turn the top-level folder list from the last Space usage scan into a level
+static void browse_level_from_cache(App* app) {
+    BrLevel* L = &app->pending_level;
+    memset(L, 0, sizeof(*L));
+    snprintf(L->path, sizeof(L->path), "%s", STORAGE_EXT_PATH_PREFIX);
+    L->e = malloc(sizeof(BrEntry) * BR_MAX);
+    if(!app->root_cache) return;
+    L->n = app->root_cache_n < BR_MAX ? app->root_cache_n : BR_MAX;
+    memcpy(L->e, app->root_cache, sizeof(BrEntry) * L->n);
+    L->total = app->root_cache_total;
+}
+
 static int32_t worker_fn(void* ctx) {
     App* app = ctx;
+    if(app->running == TestBrowse) {
+        if(app->browse_expect == 0) {
+            // Top level: run the Space usage scan, which has real progress
+            // and keeps its folder list for next time
+            FuriString* tmp = furi_string_alloc();
+            test_space(app, tmp);
+            furi_string_free(tmp);
+            browse_level_from_cache(app);
+        } else {
+            browse_walk(app);
+        }
+        view_dispatcher_send_custom_event(app->vd, EvtDone);
+        return 0;
+    }
     FuriString* body = furi_string_alloc();
     furi_string_reset(app->out);
     app->bar_on = false;
+    app->score = -1;
+    read_card_id(app);
     if(app->running == TestAll) {
-        const TestId seq[] = {TestInfo, TestSpace, TestApps, TestProbe, TestScan, TestSpeed};
+        TestId seq[6];
+        size_t nseq = 0;
+        seq[nseq++] = TestInfo;
+        seq[nseq++] = TestSpace;
+        seq[nseq++] = TestApps;
+        if(app->settings.full_probe != 2) seq[nseq++] = TestProbe;
+        seq[nseq++] = TestScan;
+        seq[nseq++] = TestSpeed;
+        app->probe_deep = app->settings.full_probe == 1;
+
         Verdict worst = VerdictGood;
-        int issues = 0, ran = 0;
+        int issues = 0, ran = 0, score = 100;
         bool bar_on = false;
         uint8_t bar[3] = {0};
-        for(size_t i = 0; i < COUNT_OF(seq) && !app->cancel; i++) {
+        for(size_t i = 0; i < nseq && !app->cancel; i++) {
             furi_string_reset(body);
             run_one(app, seq[i], body);
             ran++;
             if(app->verdict >= VerdictWarn) issues++;
             if(app->verdict > worst) worst = app->verdict;
+            score -= score_penalty(seq[i], app->verdict, app->m);
             if(app->bar_on) {
                 bar_on = true;
                 memcpy(bar, app->bar, sizeof(bar));
             }
+            if(storage_sd_status(app->storage) == FSE_OK) history_append(app, test_title(seq[i]));
             furi_string_cat_printf(
                 app->out, "== %s ==\n>> %s\n\n", test_title(seq[i]), app->headline);
             furi_string_cat(app->out, body);
             furi_string_cat(app->out, "\n");
         }
+        if(score < 0) score = 0;
+        app->score = score;
+        char head[24];
+        snprintf(head, sizeof(head), "Score %d/100 %c", score, score_grade(score));
         if(issues)
-            set_verdict(
-                app, worst, "Needs attention", "%d of %d checks\nflagged a problem", issues, ran);
+            set_verdict(app, worst, head, "%d of %d checks\nflagged a problem", issues, ran);
         else
-            set_verdict(
-                app, VerdictGood, "All checks passed", "%d checks run\nno problems found", ran);
+            set_verdict(app, VerdictGood, head, "%d checks run\nno problems found", ran);
+        furi_string_cat_printf(
+            app->out,
+            "== Health score ==\n%d/100, grade %c\n%s\n",
+            score,
+            score_grade(score),
+            app->settings.full_probe == 2 ? "(fake test skipped\nin Settings)\n" : "");
+        memset(app->m, 0, sizeof(app->m));
+        app->m[0] = score;
         app->bar_on = bar_on;
         memcpy(app->bar, bar, sizeof(bar));
     } else {
@@ -1349,12 +1785,152 @@ static int32_t worker_fn(void* ctx) {
         furi_string_set(app->out, body);
     }
     if(storage_sd_status(app->storage) == FSE_OK) {
+        history_append(app, test_title(app->running));
         report_append(app, test_title(app->running), app->out);
         furi_string_cat(app->out, "\nSaved to apps_data/\nsd_health/report.txt\n");
     }
     furi_string_free(body);
     view_dispatcher_send_custom_event(app->vd, EvtDone);
     return 0;
+}
+
+/* ---------- card history screen ---------- */
+
+#define HIST_SHOW 30
+
+static void show_history(App* app) {
+    read_card_id(app);
+    furi_string_reset(app->out);
+    FuriString* lines[HIST_SHOW];
+    int nl = 0;
+    char others[16][12];
+    int no = 0;
+    int32_t first_w = -1, last_w = -1, first_r = -1, last_r = -1, first_i = -1, last_i = -1;
+    int32_t first_ms = -1, last_ms = -1, first_sc = -1, last_sc = -1;
+    char first_date[17] = {0};
+    int total_mine = 0;
+    char probe_last[24] = {0};
+
+    File* f = storage_file_alloc(app->storage);
+    if(storage_file_open(f, HISTORY_PATH, FSAM_READ, FSOM_OPEN_EXISTING)) {
+        uint64_t size = storage_file_size(f);
+        uint32_t start = size > 8000 ? (uint32_t)(size - 8000) : 0; // newest ~8 KB
+        if(start) storage_file_seek(f, start, true);
+        uint32_t len = (uint32_t)(size - start);
+        char* data = malloc(len + 1);
+        len = storage_file_read(f, data, len);
+        data[len] = 0;
+        char* p = data;
+        if(start) { // skip the cut-off first line
+            char* nlp = strchr(p, '\n');
+            p = nlp ? nlp + 1 : p + len;
+        }
+        while(*p) {
+            char* eol = strchr(p, '\n');
+            if(eol) *eol = 0;
+            // date;serial;product;test;verdict;headline;m1;m2;m3
+            char* fld[9] = {0};
+            int nf = 0;
+            char* q = p;
+            while(nf < 9) {
+                fld[nf++] = q;
+                char* sep = strchr(q, ';');
+                if(!sep) break;
+                *sep = 0;
+                q = sep + 1;
+            }
+            if(nf == 9) {
+                if(strcmp(fld[1], app->card_serial) != 0) {
+                    bool known = false;
+                    for(int i = 0; i < no; i++)
+                        if(!strcmp(others[i], fld[1])) known = true;
+                    if(!known && no < 16) snprintf(others[no++], sizeof(others[0]), "%s", fld[1]);
+                } else {
+                    total_mine++;
+                    if(!first_date[0]) snprintf(first_date, sizeof(first_date), "%s", fld[0]);
+                    int32_t m1 = strtol(fld[6], NULL, 10), m2 = strtol(fld[7], NULL, 10),
+                            m3 = strtol(fld[8], NULL, 10);
+                    if(!strcmp(fld[3], "Speed test") && m1 > 0) {
+                        if(first_w < 0) {
+                            first_w = m1;
+                            first_r = m2;
+                            first_i = m3;
+                        }
+                        last_w = m1;
+                        last_r = m2;
+                        last_i = m3;
+                    }
+                    if(!strcmp(fld[3], "Read scan") && m1 > 0) {
+                        if(first_ms < 0) first_ms = m1;
+                        last_ms = m1;
+                    }
+                    if(!strcmp(fld[3], "Full check")) {
+                        if(first_sc < 0) first_sc = m1;
+                        last_sc = m1;
+                    }
+                    if(!strcmp(fld[3], "Fake capacity test"))
+                        snprintf(probe_last, sizeof(probe_last), "%s", fld[5]);
+                    if(nl == HIST_SHOW) { // keep only the newest entries
+                        furi_string_free(lines[0]);
+                        memmove(lines, lines + 1, sizeof(lines[0]) * (HIST_SHOW - 1));
+                        nl--;
+                    }
+                    lines[nl++] =
+                        furi_string_alloc_printf("%s\n %s: %s\n", fld[0], fld[3], fld[5]);
+                }
+            }
+            if(!eol) break;
+            p = eol + 1;
+        }
+        free(data);
+    }
+    storage_file_close(f);
+    storage_file_free(f);
+
+    furi_string_cat_printf(
+        app->out,
+        "Card: %s\nSerial: %s\n",
+        app->card_product[0] ? app->card_product : "?",
+        app->card_serial);
+    if(!total_mine) {
+        furi_string_cat(
+            app->out,
+            "\nNo results saved for\nthis card yet. Every\ntest you run is added\nhere automatically.\n");
+    } else {
+        furi_string_cat_printf(
+            app->out, "First seen:\n %s\nResults saved: %d\n", first_date, total_mine);
+        furi_string_cat(app->out, "\n-- Trend (first > last) --\n");
+        if(first_sc >= 0)
+            furi_string_cat_printf(app->out, "Score: %ld > %ld\n", (long)first_sc, (long)last_sc);
+        if(first_w >= 0) {
+            furi_string_cat_printf(
+                app->out, "Write: %ld > %ld KB/s\n", (long)first_w, (long)last_w);
+            furi_string_cat_printf(
+                app->out, "Read: %ld > %ld KB/s\n", (long)first_r, (long)last_r);
+            furi_string_cat_printf(
+                app->out, "Random: %ld > %ld /s\n", (long)first_i, (long)last_i);
+            if(last_w * 10 < first_w * 8) furi_string_cat(app->out, "  Writes got 20%+ slower!\n");
+        }
+        if(first_ms >= 0)
+            furi_string_cat_printf(
+                app->out, "Avg read: %ld > %ld ms\n", (long)first_ms, (long)last_ms);
+        if(probe_last[0]) furi_string_cat_printf(app->out, "Last fake test: %s\n", probe_last);
+        if(first_sc < 0 && first_w < 0 && first_ms < 0)
+            furi_string_cat(
+                app->out, "(run Speed test, Read\nscan or Full check to\nsee trends)\n");
+        furi_string_cat(app->out, "\n-- Newest first --\n");
+        for(int i = nl - 1; i >= 0; i--)
+            furi_string_cat(app->out, furi_string_get_cstr(lines[i]));
+    }
+    for(int i = 0; i < nl; i++)
+        furi_string_free(lines[i]);
+    if(no) furi_string_cat_printf(app->out, "\nOther cards seen: %d\n", no);
+    furi_string_cat(app->out, "\nDates use the Flipper's\nclock (Settings > Date).\n");
+
+    text_box_set_text(app->text, furi_string_get_cstr(app->out));
+    text_box_set_focus(app->text, TextBoxFocusStart);
+    app->text_prev = ViewMenu;
+    switch_view(app, ViewText);
 }
 
 static void start_test(App* app, TestId t) {
@@ -1418,8 +1994,10 @@ static void confirm_cb(DialogExResult result, void* ctx) {
     if(result == DialogExResultRight) {
         uint32_t ev = app->pending == TestAll          ? EvtStartAll :
                       app->pending == TestClearReports ? EvtClearReports :
-                                                         EvtStartProbe;
+                                                         EvtStartProbeDeep;
         view_dispatcher_send_custom_event(app->vd, ev);
+    } else if(result == DialogExResultCenter && app->pending == TestProbe) {
+        view_dispatcher_send_custom_event(app->vd, EvtStartProbe);
     } else if(result == DialogExResultLeft) {
         switch_view(app, ViewMenu);
     }
@@ -1427,12 +2005,547 @@ static void confirm_cb(DialogExResult result, void* ctx) {
 
 static void ask(App* app, TestId t, const char* header, const char* text, const char* ok) {
     app->pending = t;
+    dialog_ex_set_center_button_text(app->confirm, NULL);
     dialog_ex_set_header(app->confirm, header, 64, 1, AlignCenter, AlignTop);
     dialog_ex_set_icon(app->confirm, 2, 16, &I_v_warn);
     dialog_ex_set_text(app->confirm, text, 30, 15, AlignLeft, AlignTop);
     dialog_ex_set_left_button_text(app->confirm, "Cancel");
     dialog_ex_set_right_button_text(app->confirm, ok);
     switch_view(app, ViewConfirm);
+}
+
+/* ---------- sharing: summary, QR code and NFC tag ---------- */
+
+typedef struct {
+    App* app;
+} BrowseModel; // also used by the QR and NFC views
+
+#define HT_COUNT 7
+static const char* const ht_names[HT_COUNT] = {
+    "Card info",
+    "Space usage",
+    "App check",
+    "Fake capacity test",
+    "Read scan",
+    "Speed test",
+    "Full check"};
+
+typedef struct {
+    bool have[HT_COUNT];
+    char head[HT_COUNT][24];
+    int32_t m[HT_COUNT][3];
+    char date[17];
+} Latest;
+
+// Find the newest result of each check for the card that is inserted
+static void history_latest(App* app, Latest* L) {
+    memset(L, 0, sizeof(*L));
+    File* f = storage_file_alloc(app->storage);
+    if(storage_file_open(f, HISTORY_PATH, FSAM_READ, FSOM_OPEN_EXISTING)) {
+        uint64_t size = storage_file_size(f);
+        uint32_t start = size > 6000 ? (uint32_t)(size - 6000) : 0;
+        if(start) storage_file_seek(f, start, true);
+        uint32_t len = (uint32_t)(size - start);
+        char* data = malloc(len + 1);
+        len = storage_file_read(f, data, len);
+        data[len] = 0;
+        char* p = data;
+        if(start) {
+            char* nlp = strchr(p, '\n');
+            p = nlp ? nlp + 1 : p + len;
+        }
+        while(*p) {
+            char* eol = strchr(p, '\n');
+            if(eol) *eol = 0;
+            char* fld[9] = {0};
+            int nf = 0;
+            char* q = p;
+            while(nf < 9) {
+                fld[nf++] = q;
+                char* sep = strchr(q, ';');
+                if(!sep) break;
+                *sep = 0;
+                q = sep + 1;
+            }
+            if(nf == 9 && !strcmp(fld[1], app->card_serial)) {
+                for(int i = 0; i < HT_COUNT; i++) {
+                    if(strcmp(fld[3], ht_names[i]) != 0) continue;
+                    L->have[i] = true;
+                    snprintf(L->head[i], sizeof(L->head[i]), "%s", fld[5]);
+                    for(int k = 0; k < 3; k++)
+                        L->m[i][k] = strtol(fld[6 + k], NULL, 10);
+                    snprintf(L->date, sizeof(L->date), "%s", fld[0]);
+                }
+            }
+            if(!eol) break;
+            p = eol + 1;
+        }
+        free(data);
+    }
+    storage_file_close(f);
+    storage_file_free(f);
+}
+
+static void fmt_mb(char* out, size_t n, int32_t mb) {
+    if(mb >= 1000)
+        snprintf(out, n, "%ld.%ld GB", (long)(mb / 1000), (long)((mb % 1000) / 100));
+    else
+        snprintf(out, n, "%ld MB", (long)mb);
+}
+
+// Build the shareable summary. compact = short form for the QR code.
+static void build_summary(App* app, FuriString* o, bool compact) {
+    Latest* L = malloc(sizeof(Latest));
+    read_card_id(app);
+    history_latest(app, L);
+    char a[16], b[16];
+    furi_string_reset(o);
+    if(compact)
+        furi_string_cat_printf(o, "SD Health %s %s\n", app->card_product, app->card_serial);
+    else
+        furi_string_cat_printf(
+            o,
+            "SD Card Health report\nCard: %s, serial %s\nLast test: %s\n",
+            app->card_product,
+            app->card_serial,
+            L->date[0] ? L->date : "none");
+    bool any = false;
+    for(int i = 0; i < HT_COUNT; i++)
+        any |= L->have[i];
+    if(!any) {
+        furi_string_cat(o, "No results yet. Run Full check first.\n");
+        free(L);
+        return;
+    }
+    if(L->have[6]) {
+        int sc = L->m[6][0];
+        furi_string_cat_printf(o, "Score: %d/100 %c\n", sc, score_grade(sc));
+    }
+    if(L->have[0]) {
+        fmt_mb(a, sizeof(a), L->m[0][0]);
+        if(compact)
+            furi_string_cat_printf(o, "Info: %s\n", L->head[0]);
+        else
+            furi_string_cat_printf(
+                o,
+                "Card info: %s (claims %s, %ld warning signs)\n",
+                L->head[0],
+                a,
+                (long)L->m[0][1]);
+    }
+    if(L->have[1]) {
+        fmt_mb(a, sizeof(a), L->m[1][0]);
+        fmt_mb(b, sizeof(b), L->m[1][1]);
+        furi_string_cat_printf(
+            o,
+            compact ? "Space: %s used %s new %ldGB\n" :
+                      "Space: files %s, used %s, best new card %ld GB\n",
+            a,
+            b,
+            (long)L->m[1][2]);
+    }
+    if(L->have[2])
+        furi_string_cat_printf(
+            o,
+            compact ? "Apps: %ld ok %ld bad\n" : "Apps: %ld checked, %ld broken\n",
+            (long)(L->m[2][0] - L->m[2][1]),
+            (long)L->m[2][1]);
+    if(L->have[3]) {
+        fmt_mb(a, sizeof(a), L->m[3][0]);
+        furi_string_cat_printf(o, "Fake test: %s (%s)\n", L->head[3], a);
+    } else {
+        furi_string_cat(o, "Fake test: not run\n");
+    }
+    if(L->have[4])
+        furi_string_cat_printf(
+            o,
+            compact ? "Scan: %s %ldms\n" : "Read scan: %s, avg %ld ms, %ld errors\n",
+            L->head[4],
+            (long)L->m[4][0],
+            (long)L->m[4][1]);
+    if(L->have[5])
+        furi_string_cat_printf(
+            o,
+            compact ? "Speed: W%ld R%ld KB/s\n" :
+                      "Speed: write %ld KB/s, read %ld KB/s, random 4K %ld/s\n",
+            (long)L->m[5][0],
+            (long)L->m[5][1],
+            (long)L->m[5][2]);
+    if(!compact) furi_string_cat(o, "Made with SD Card Health by NoFussIT, nofussit.co.za\n");
+    free(L);
+}
+
+static void save_summary(App* app, FuriString* s) {
+    storage_simply_mkdir(app->storage, EXT_PATH("apps_data"));
+    storage_simply_mkdir(app->storage, REPORT_DIR);
+    File* f = storage_file_alloc(app->storage);
+    if(storage_file_open(f, SUMMARY_PATH, FSAM_WRITE, FSOM_CREATE_ALWAYS))
+        storage_file_write(f, furi_string_get_cstr(s), furi_string_size(s));
+    storage_file_close(f);
+    storage_file_free(f);
+}
+
+static void share_qr(App* app) {
+    FuriString* s = furi_string_alloc();
+    build_summary(app, s, false);
+    save_summary(app, s);
+    build_summary(app, s, true);
+    free(app->qr);
+    app->qr = malloc(qrcodegen_BUFFER_LEN_FOR_VERSION(QR_MAX_VER));
+    uint8_t* tmp = malloc(qrcodegen_BUFFER_LEN_FOR_VERSION(QR_MAX_VER));
+    bool ok = qrcodegen_encodeText(
+        furi_string_get_cstr(s),
+        tmp,
+        app->qr,
+        qrcodegen_Ecc_LOW,
+        qrcodegen_VERSION_MIN,
+        QR_MAX_VER,
+        qrcodegen_Mask_AUTO,
+        true);
+    free(tmp);
+    if(!ok) {
+        free(app->qr);
+        app->qr = NULL;
+    }
+    app->share_len = furi_string_size(s);
+    furi_string_free(s);
+    switch_view(app, ViewQr);
+}
+
+static void qr_draw(Canvas* c, void* model) {
+    App* app = ((BrowseModel*)model)->app;
+    canvas_clear(c);
+    if(!app || !app->qr) {
+        canvas_set_font(c, FontSecondary);
+        canvas_draw_str_aligned(c, 64, 32, AlignCenter, AlignCenter, "Summary too long for QR");
+        return;
+    }
+    int n = qrcodegen_getSize(app->qr);
+    int scale = 64 / (n + 2);
+    if(scale < 1) scale = 1;
+    int size = n * scale;
+    int ox = (64 - size) / 2, oy = (64 - size) / 2;
+    for(int y = 0; y < n; y++)
+        for(int x = 0; x < n; x++)
+            if(qrcodegen_getModule(app->qr, x, y))
+                canvas_draw_box(c, ox + x * scale, oy + y * scale, scale, scale);
+    canvas_set_font(c, FontPrimary);
+    canvas_draw_str(c, 68, 12, "Scan me");
+    canvas_set_font(c, FontSecondary);
+    canvas_draw_str(c, 68, 25, "Use your");
+    canvas_draw_str(c, 68, 34, "phone camera");
+    canvas_draw_str(c, 68, 46, "Full report:");
+    canvas_draw_str(c, 68, 55, "summary.txt");
+    canvas_draw_str(c, 68, 64, "Back = done");
+}
+
+static bool qr_input(InputEvent* e, void* ctx) {
+    App* app = ctx;
+    if(e->type == InputTypeShort && (e->key == InputKeyBack || e->key == InputKeyOk)) {
+        free(app->qr);
+        app->qr = NULL;
+        switch_view(app, ViewMenu);
+    }
+    return true;
+}
+
+static NfcCommand nfc_cb(NfcGenericEvent event, void* ctx) {
+    UNUSED(event);
+    UNUSED(ctx);
+    return NfcCommandContinue;
+}
+
+// Fill an NTAG216 with one NDEF text record holding the summary
+static void nfc_build_tag(MfUltralightData* d, const char* text, size_t tlen) {
+    mf_ultralight_reset(d);
+    d->type = MfUltralightTypeNTAG216;
+    d->version = (MfUltralightVersion){0x00, 0x04, 0x04, 0x02, 0x01, 0x00, 0x13, 0x03};
+    d->pages_total = 231;
+    d->pages_read = 231;
+    uint8_t uid[7] = {0x04};
+    for(int i = 1; i < 7; i++)
+        uid[i] = (uint8_t)furi_hal_random_get();
+    iso14443_3a_set_uid(d->iso14443_3a_data, uid, 7);
+    const uint8_t atqa[2] = {0x44, 0x00};
+    iso14443_3a_set_atqa(d->iso14443_3a_data, atqa);
+    iso14443_3a_set_sak(d->iso14443_3a_data, 0x00);
+
+    uint8_t* mem = (uint8_t*)d->page; // pages are 4 bytes each, back to back
+    memset(mem, 0, 231 * 4);
+    mem[0] = uid[0];
+    mem[1] = uid[1];
+    mem[2] = uid[2];
+    mem[3] = 0x88 ^ uid[0] ^ uid[1] ^ uid[2];
+    memcpy(&mem[4], &uid[3], 4);
+    mem[8] = uid[3] ^ uid[4] ^ uid[5] ^ uid[6];
+    mem[9] = 0x48;
+    // capability container: NDEF, v1.0, 872 bytes, read/write
+    mem[12] = 0xE1;
+    mem[13] = 0x10;
+    mem[14] = 0x6D;
+    mem[15] = 0x00;
+
+    if(tlen > NFC_TEXT_MAX) tlen = NFC_TEXT_MAX;
+    size_t payload = 3 + tlen; // status byte + "en" + text
+    bool sr = payload < 256;
+    size_t rec = 1 + 1 + (sr ? 1 : 4) + 1 + payload;
+    uint8_t* w = &mem[16];
+    *w++ = 0x03; // NDEF message TLV
+    if(rec < 255) {
+        *w++ = (uint8_t)rec;
+    } else {
+        *w++ = 0xFF;
+        *w++ = (uint8_t)(rec >> 8);
+        *w++ = (uint8_t)rec;
+    }
+    *w++ = sr ? 0xD1 : 0xC1; // MB ME (SR) TNF=well-known
+    *w++ = 0x01; // type length
+    if(sr) {
+        *w++ = (uint8_t)payload;
+    } else {
+        *w++ = 0;
+        *w++ = 0;
+        *w++ = (uint8_t)(payload >> 8);
+        *w++ = (uint8_t)payload;
+    }
+    *w++ = 'T';
+    *w++ = 0x02; // UTF-8, language code length 2
+    *w++ = 'e';
+    *w++ = 'n';
+    memcpy(w, text, tlen);
+    w += tlen;
+    *w = 0xFE; // terminator
+    // dynamic lock, CFG0 (no password), CFG1, PWD, PACK
+    mem[226 * 4 + 3] = 0xBD;
+    mem[227 * 4 + 0] = 0x04;
+    mem[227 * 4 + 3] = 0xFF;
+    mem[228 * 4 + 1] = 0x05;
+    memset(&mem[229 * 4], 0xFF, 4);
+}
+
+static void share_nfc_stop(App* app) {
+    if(app->nfc_listener) {
+        nfc_listener_stop(app->nfc_listener);
+        nfc_listener_free(app->nfc_listener);
+        app->nfc_listener = NULL;
+    }
+    if(app->nfc) {
+        nfc_free(app->nfc);
+        app->nfc = NULL;
+    }
+    if(app->nfc_data) {
+        mf_ultralight_free(app->nfc_data);
+        app->nfc_data = NULL;
+    }
+    notification_message(app->notif, &sequence_blink_stop);
+}
+
+static void share_nfc(App* app) {
+    FuriString* s = furi_string_alloc();
+    build_summary(app, s, false);
+    save_summary(app, s);
+    app->share_len = furi_string_size(s);
+    app->nfc_data = mf_ultralight_alloc();
+    nfc_build_tag(app->nfc_data, furi_string_get_cstr(s), furi_string_size(s));
+    furi_string_free(s);
+    app->nfc = nfc_alloc();
+    app->nfc_listener = nfc_listener_alloc(app->nfc, NfcProtocolMfUltralight, app->nfc_data);
+    nfc_listener_start(app->nfc_listener, nfc_cb, app);
+    notification_message(app->notif, &sequence_blink_start_cyan);
+    switch_view(app, ViewNfc);
+}
+
+static void nfc_draw(Canvas* c, void* model) {
+    App* app = ((BrowseModel*)model)->app;
+    canvas_clear(c);
+    draw_header(c, "Share by NFC");
+    // phone + waves
+    canvas_draw_rframe(c, 6, 17, 22, 38, 3);
+    canvas_draw_line(c, 13, 51, 20, 51);
+    uint8_t f = app ? (app->nfc_frame / 6) % 3 : 0;
+    for(int i = 0; i <= f; i++)
+        canvas_draw_circle(c, 34, 36, 4 + i * 5);
+    canvas_draw_box(c, 28, 33, 3, 7);
+    canvas_set_font(c, FontSecondary);
+    canvas_draw_str(c, 52, 22, "Tag is live.");
+    canvas_draw_str(c, 52, 32, "Hold your phone");
+    canvas_draw_str(c, 52, 41, "on the Flipper's");
+    canvas_draw_str(c, 52, 50, "back to read it.");
+    canvas_draw_str(c, 52, 62, "Back = stop");
+}
+
+static bool nfc_input(InputEvent* e, void* ctx) {
+    App* app = ctx;
+    if(e->type == InputTypeShort && (e->key == InputKeyBack || e->key == InputKeyOk)) {
+        share_nfc_stop(app);
+        switch_view(app, ViewMenu);
+    }
+    return true;
+}
+
+/* ---------- space browser ---------- */
+
+static void browse_free_level(BrLevel* L) {
+    free(L->e);
+    L->e = NULL;
+    L->n = 0;
+}
+
+static void browse_push_pending(App* app) {
+    if(app->depth + 1 >= BR_DEPTH) {
+        browse_free_level(&app->pending_level);
+        return;
+    }
+    app->levels[++app->depth] = app->pending_level;
+    app->pending_level.e = NULL;
+    switch_view(app, ViewBrowse);
+}
+
+static void browse_open_root(App* app) {
+    while(app->depth >= 0)
+        browse_free_level(&app->levels[app->depth--]);
+    if(app->root_cache && app->root_cache_n) { // reuse the last Space usage scan
+        browse_level_from_cache(app);
+        browse_push_pending(app);
+        return;
+    }
+    app->browse_expect = 0;
+    start_test(app, TestBrowse);
+}
+
+static void browse_draw(Canvas* c, void* model) {
+    App* app = ((BrowseModel*)model)->app;
+    canvas_clear(c);
+    if(!app || app->depth < 0) return;
+    BrLevel* L = &app->levels[app->depth];
+    const char* name = strrchr(L->path, '/');
+    name = (app->depth == 0 || !name) ? "SD card" : name + 1;
+    char head[64], sz[16], nm[40];
+    fmt_size(sz, sizeof(sz), L->total);
+    snprintf(nm, sizeof(nm), "%s", name);
+    snprintf(head, sizeof(head), "%s %s", nm, sz);
+    canvas_set_font(c, FontPrimary);
+    size_t len = strlen(nm);
+    while(len > 2 && canvas_string_width(c, head) > 106) { // keep clear of the logo
+        nm[--len] = 0;
+        nm[len - 1] = '~';
+        snprintf(head, sizeof(head), "%s %s", nm, sz);
+    }
+    draw_header(c, head);
+    canvas_set_font(c, FontSecondary);
+    if(!L->n) {
+        canvas_draw_str_aligned(c, 64, 38, AlignCenter, AlignCenter, "Empty folder");
+        return;
+    }
+    for(uint16_t r = 0; r < MENU_ROWS && L->top + r < L->n; r++) {
+        uint16_t i = L->top + r;
+        BrEntry* e = &L->e[i];
+        int y = 12 + (int)r * 13;
+        if(i == L->sel) {
+            canvas_draw_rbox(c, 0, y, 123, 13, 2);
+            canvas_set_color(c, ColorWhite);
+        }
+        canvas_draw_icon(c, 3, y + 2, e->dir ? &I_ic_folder : &I_ic_file);
+        fmt_size(sz, sizeof(sz), e->size);
+        int sw = canvas_string_width(c, sz);
+        canvas_draw_str(c, 120 - sw, y + 10, sz);
+        snprintf(nm, sizeof(nm), "%s", e->name);
+        len = strlen(nm);
+        while(len > 1 && canvas_string_width(c, nm) > 120 - sw - 20) {
+            nm[--len] = 0;
+            if(len > 1) nm[len - 1] = '~';
+        }
+        canvas_draw_str(c, 17, y + 10, nm);
+        canvas_set_color(c, ColorBlack);
+    }
+    elements_scrollbar_pos(c, 128, 12, 52, L->sel, L->n);
+}
+
+static bool browse_input(InputEvent* e, void* ctx) {
+    App* app = ctx;
+    if(app->depth < 0) return false;
+    if(e->type != InputTypeShort && e->type != InputTypeRepeat) return true;
+    BrLevel* L = &app->levels[app->depth];
+    if(e->key == InputKeyUp && L->n) {
+        L->sel = L->sel ? L->sel - 1 : L->n - 1;
+    } else if(e->key == InputKeyDown && L->n) {
+        L->sel = (L->sel + 1) % L->n;
+    } else if((e->key == InputKeyOk || e->key == InputKeyRight) && e->type == InputTypeShort) {
+        if(L->n && L->e[L->sel].dir && app->depth + 1 < BR_DEPTH) {
+            int n = snprintf(
+                app->browse_target,
+                sizeof(app->browse_target),
+                "%s/%s",
+                L->path,
+                L->e[L->sel].name);
+            app->browse_expect = L->e[L->sel].files ? L->e[L->sel].files : 1;
+            if(n > 0 && (size_t)n < sizeof(app->browse_target)) start_test(app, TestBrowse);
+        }
+        return true;
+    } else if((e->key == InputKeyBack || e->key == InputKeyLeft) && e->type == InputTypeShort) {
+        browse_free_level(L);
+        app->depth--;
+        if(app->depth < 0) switch_view(app, ViewMenu);
+    } else {
+        return true;
+    }
+    if(app->depth >= 0) {
+        L = &app->levels[app->depth];
+        if(L->sel < L->top) L->top = L->sel;
+        if(L->sel >= L->top + MENU_ROWS) L->top = L->sel - MENU_ROWS + 1;
+    }
+    with_view_model(app->browse, BrowseModel * m, { m->app = app; }, true);
+    return true;
+}
+
+/* ---------- settings ---------- */
+
+static const char* const on_off[] = {"Off", "On"};
+static const char* const probe_modes[] = {"Quick", "Deep", "Skip"};
+
+static void set_vibro(VariableItem* it) {
+    App* app = variable_item_get_context(it);
+    uint8_t i = variable_item_get_current_value_index(it);
+    app->settings.vibro = i;
+    variable_item_set_current_value_text(it, on_off[i]);
+}
+
+static void set_led(VariableItem* it) {
+    App* app = variable_item_get_context(it);
+    uint8_t i = variable_item_get_current_value_index(it);
+    app->settings.led = i;
+    variable_item_set_current_value_text(it, on_off[i]);
+}
+
+static void set_splash(VariableItem* it) {
+    App* app = variable_item_get_context(it);
+    uint8_t i = variable_item_get_current_value_index(it);
+    app->settings.splash = i;
+    variable_item_set_current_value_text(it, on_off[i]);
+}
+
+static void set_full_probe(VariableItem* it) {
+    App* app = variable_item_get_context(it);
+    uint8_t i = variable_item_get_current_value_index(it);
+    app->settings.full_probe = i;
+    variable_item_set_current_value_text(it, probe_modes[i]);
+}
+
+static void settings_build(App* app) {
+    VariableItemList* l = app->settings_list;
+    VariableItem* it;
+    it = variable_item_list_add(l, "Vibration", 2, set_vibro, app);
+    variable_item_set_current_value_index(it, app->settings.vibro);
+    variable_item_set_current_value_text(it, on_off[app->settings.vibro]);
+    it = variable_item_list_add(l, "LED on result", 2, set_led, app);
+    variable_item_set_current_value_index(it, app->settings.led);
+    variable_item_set_current_value_text(it, on_off[app->settings.led]);
+    it = variable_item_list_add(l, "Splash screen", 2, set_splash, app);
+    variable_item_set_current_value_index(it, app->settings.splash);
+    variable_item_set_current_value_text(it, on_off[app->settings.splash]);
+    it = variable_item_list_add(l, "Full check fake", 3, set_full_probe, app);
+    variable_item_set_current_value_index(it, app->settings.full_probe);
+    variable_item_set_current_value_text(it, probe_modes[app->settings.full_probe]);
 }
 
 /* ---------- main menu ---------- */
@@ -1444,35 +2557,64 @@ typedef struct {
 } MenuItemDef;
 
 static const MenuItemDef menu_items[] = {
+    {"Full check (all)", &I_ic_all, TestAll},
     {"Card info", &I_ic_info, TestInfo},
     {"Space usage", &I_ic_space, TestSpace},
+    {"Browse space", &I_ic_folder, TestBrowse},
     {"App check", &I_ic_apps, TestApps},
     {"Fake capacity test", &I_ic_fake, TestProbe},
     {"Read scan", &I_ic_scan, TestScan},
     {"Speed test", &I_ic_speed, TestSpeed},
-    {"Full check (all)", &I_ic_all, TestAll},
+    {"Card history", &I_ic_history, TestHistory},
+    {"Share by QR code", &I_ic_qr, TestShareQr},
+    {"Share by NFC", &I_ic_nfc, TestShareNfc},
     {"Saved reports", &I_ic_report, TestShowReport},
-    {"Clear saved reports", &I_ic_clear, TestClearReports},
+    {"Clear saved data", &I_ic_clear, TestClearReports},
+    {"Settings", &I_ic_settings, TestSettings},
     {"About", &I_ic_about, TestAbout},
 };
-#define MENU_ROWS 4
 
 static void menu_select(App* app, TestId id) {
     switch(id) {
     case TestProbe:
-    case TestAll:
         ask(app,
             id,
             test_title(id),
-            "Overwrites ~100 tiny\nspots, then restores\nthem. Keep card in!",
-            "Start");
+            "Writes tiny spots,\nputs them back.\nQuick 1m, Deep 4m",
+            "Deep");
+        dialog_ex_set_center_button_text(app->confirm, "Quick");
+        break;
+    case TestAll:
+        if(app->settings.full_probe == 2)
+            start_test(app, TestAll);
+        else
+            ask(app,
+                id,
+                test_title(id),
+                "Writes tiny spots,\nputs them back.\nKeep card in!",
+                "Start");
         break;
     case TestClearReports:
         ask(app,
             id,
-            "Clear saved reports?",
-            "Deletes all saved\nresults. Your other\nfiles are safe.",
+            "Clear saved data?",
+            "Deletes reports and\ncard history. Other\nfiles are safe.",
             "Clear");
+        break;
+    case TestBrowse:
+        browse_open_root(app);
+        break;
+    case TestHistory:
+        show_history(app);
+        break;
+    case TestSettings:
+        switch_view(app, ViewSettings);
+        break;
+    case TestShareQr:
+        share_qr(app);
+        break;
+    case TestShareNfc:
+        share_nfc(app);
         break;
     case TestShowReport:
         show_report_file(app);
@@ -1662,6 +2804,7 @@ static bool summary_input(InputEvent* e, void* ctx) {
         return true;
     }
     if(e->key == InputKeyLeft || e->key == InputKeyBack) {
+        notification_message(app->notif, &sequence_blink_stop);
         switch_view(app, ViewMenu);
         return true;
     }
@@ -1700,13 +2843,33 @@ static bool custom_cb(void* ctx, uint32_t event) {
         furi_thread_free(app->worker);
         app->worker = NULL;
         notification_message(app->notif, &sequence_display_backlight_enforce_auto);
-        notification_message(
-            app->notif,
-            app->verdict >= VerdictWarn ? &sequence_double_vibro : &sequence_single_vibro);
+        if(app->running == TestBrowse) {
+            if(app->cancel) {
+                browse_free_level(&app->pending_level);
+                switch_view(app, app->depth >= 0 ? ViewBrowse : ViewMenu);
+            } else {
+                browse_push_pending(app);
+            }
+            with_view_model(app->browse, BrowseModel * m, { m->app = app; }, true);
+            return true;
+        }
+        if(app->settings.vibro)
+            notification_message(
+                app->notif,
+                app->verdict >= VerdictWarn ? &sequence_double_vibro : &sequence_single_vibro);
+        if(app->settings.led) {
+            notification_message(
+                app->notif,
+                app->verdict == VerdictBad  ? &sequence_blink_start_red :
+                app->verdict == VerdictWarn ? &sequence_blink_start_yellow :
+                app->verdict == VerdictGood ? &sequence_blink_start_green :
+                                              &sequence_blink_stop);
+        }
         show_summary(app, test_title(app->running));
         return true;
     }
-    if(event == EvtStartProbe) {
+    if(event == EvtStartProbe || event == EvtStartProbeDeep) {
+        app->probe_deep = event == EvtStartProbeDeep;
         start_test(app, TestProbe);
         return true;
     }
@@ -1715,21 +2878,28 @@ static bool custom_cb(void* ctx, uint32_t event) {
         return true;
     }
     if(event == EvtClearReports) {
+        bool had_h = storage_file_exists(app->storage, HISTORY_PATH);
+        if(had_h) storage_common_remove(app->storage, HISTORY_PATH);
+        if(storage_file_exists(app->storage, SUMMARY_PATH)) {
+            storage_common_remove(app->storage, SUMMARY_PATH);
+            had_h = true;
+        }
         bool had = storage_file_exists(app->storage, REPORT_PATH);
-        FS_Error e = storage_common_remove(app->storage, REPORT_PATH);
+        FS_Error e = had ? storage_common_remove(app->storage, REPORT_PATH) : FSE_OK;
+        had = had || had_h;
         app->bar_on = false;
         if(!had) {
             set_verdict(app, VerdictInfo, "Nothing to clear", "No saved reports");
             furi_string_set(app->out, "There were no saved\nreports to clear.\n");
         } else if(e == FSE_OK) {
-            set_verdict(app, VerdictGood, "Reports cleared", "All saved results\ndeleted");
-            furi_string_set(app->out, "Saved reports cleared.\n");
+            set_verdict(app, VerdictGood, "Data cleared", "Reports and card\nhistory deleted");
+            furi_string_set(app->out, "Saved reports and card\nhistory cleared.\n");
         } else {
             set_verdict(app, VerdictBad, "Could not clear", "%s", storage_error_get_desc(e));
             furi_string_printf(
                 app->out, "Could not clear reports\n(%s).\n", storage_error_get_desc(e));
         }
-        show_summary(app, "Saved reports");
+        show_summary(app, "Clear saved data");
         return true;
     }
     return false;
@@ -1748,6 +2918,10 @@ static void tick_cb(void* ctx) {
             },
             true);
         if(done) switch_view(app, ViewMenu);
+    } else if(app->current == ViewNfc) {
+        app->nfc_frame++;
+        with_view_model(
+            app->nfc_view, BrowseModel * m, { m->app = app; }, (app->nfc_frame % 6) == 0);
     } else if(app->current == ViewProgress) {
         with_view_model(app->progress, ProgressModel * m, { m->frame++; }, true);
     }
@@ -1767,6 +2941,14 @@ static uint32_t prev_text(void* ctx) {
 static uint32_t prev_menu(void* ctx) {
     UNUSED(ctx);
     App* app = g_app;
+    app->current = ViewMenu;
+    return ViewMenu;
+}
+
+static uint32_t prev_settings(void* ctx) {
+    UNUSED(ctx);
+    App* app = g_app;
+    settings_save(app);
     app->current = ViewMenu;
     return ViewMenu;
 }
@@ -1791,12 +2973,15 @@ int32_t sd_health_app(void* p) {
     App* app = malloc(sizeof(App));
     memset(app, 0, sizeof(App));
     app->fake_state = -1;
+    app->score = -1;
+    app->depth = -1;
     app->text_prev = ViewMenu;
     g_app = app;
     app->out = furi_string_alloc();
     app->gui = furi_record_open(RECORD_GUI);
     app->storage = furi_record_open(RECORD_STORAGE);
     app->notif = furi_record_open(RECORD_NOTIFICATION);
+    settings_load(app);
 
     app->vd = view_dispatcher_alloc();
     view_dispatcher_set_event_callback_context(app->vd, app);
@@ -1831,8 +3016,41 @@ int32_t sd_health_app(void* p) {
     app->about = make_view(app, sizeof(AnimModel), about_draw, about_input);
     view_dispatcher_add_view(app->vd, ViewAbout, app->about);
 
-    switch_view(app, ViewSplash);
+    app->settings_list = variable_item_list_alloc();
+    settings_build(app);
+    view_set_previous_callback(variable_item_list_get_view(app->settings_list), prev_settings);
+    view_dispatcher_add_view(
+        app->vd, ViewSettings, variable_item_list_get_view(app->settings_list));
+
+    app->browse = make_view(app, sizeof(BrowseModel), browse_draw, browse_input);
+    with_view_model(app->browse, BrowseModel * m, { m->app = app; }, false);
+    view_dispatcher_add_view(app->vd, ViewBrowse, app->browse);
+
+    app->qr_view = make_view(app, sizeof(BrowseModel), qr_draw, qr_input);
+    with_view_model(app->qr_view, BrowseModel * m, { m->app = app; }, false);
+    view_dispatcher_add_view(app->vd, ViewQr, app->qr_view);
+    app->nfc_view = make_view(app, sizeof(BrowseModel), nfc_draw, nfc_input);
+    with_view_model(app->nfc_view, BrowseModel * m, { m->app = app; }, false);
+    view_dispatcher_add_view(app->vd, ViewNfc, app->nfc_view);
+
+    switch_view(app, app->settings.splash ? ViewSplash : ViewMenu);
     view_dispatcher_run(app->vd);
+
+    share_nfc_stop(app);
+    free(app->qr);
+    view_dispatcher_remove_view(app->vd, ViewQr);
+    view_dispatcher_remove_view(app->vd, ViewNfc);
+    view_free(app->qr_view);
+    view_free(app->nfc_view);
+    notification_message(app->notif, &sequence_blink_stop);
+    view_dispatcher_remove_view(app->vd, ViewSettings);
+    view_dispatcher_remove_view(app->vd, ViewBrowse);
+    variable_item_list_free(app->settings_list);
+    view_free(app->browse);
+    while(app->depth >= 0)
+        browse_free_level(&app->levels[app->depth--]);
+    browse_free_level(&app->pending_level);
+    free(app->root_cache);
 
     view_dispatcher_remove_view(app->vd, ViewSplash);
     view_dispatcher_remove_view(app->vd, ViewMenu);

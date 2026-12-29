@@ -12,16 +12,41 @@ Created by **[NoFussIT](https://nofussit.co.za)**.
 
 | Check | What it does | Writes to the card? |
 |---|---|---|
+| **Full check** | Runs every check below in a row and gives the card a **health score out of 100** with a grade from A to F | See each check |
 | **Card info** | Maker, product name, serial, date, size, format, plus warning signs of a fake card. Also shows the firmware version and free RAM | No |
 | **Space usage** | Biggest folders and files, space lost to cluster size, and what size card to buy as a replacement | No |
+| **Browse space** | Open any folder and see how much space each item inside uses, biggest first | No |
 | **App check** | Checks every `.fap` app: corrupt, outdated ("update app" prompt), or needs newer firmware | No |
-| **Fake capacity test** | Writes a marker to about 95 spots across the whole card, reads them back, then restores the original data. Finds the card's real size | Briefly (restored and verified) |
+| **Fake capacity test** | Finds the card's real size. **Quick** tests about 95 spots, **Deep** about 380. Every spot is backed up and restored | Briefly (restored and verified) |
 | **Read scan** | Reads 1,024 spots across the card and times each one | No |
-| **Speed test** | Writes, reads back and deletes a 4 MB test file | Temporary file only |
-| **Full check** | Runs all of the above in a row | |
+| **Speed test** | Writes, reads back and deletes a 4 MB test file, then times random 4 KB reads | Temporary file only |
 
-Every result gets a summary screen. Press **Details** for the full report. Results are also
-saved to `apps_data/sd_health/report.txt`.
+Every result gets a summary screen and the LED flashes green, yellow or red. Press **Details**
+for the full report. Results are saved to `apps_data/sd_health/report.txt`.
+
+### Card history
+
+Every result is saved against the card's serial number in `apps_data/sd_health/history.txt`.
+**Card history** shows when the card was first tested and how its score, write, read and random
+read speeds have changed, so you can spot a card that is wearing out. It uses the Flipper's
+clock, so set the date in the Flipper's settings first.
+
+### Sharing results with a phone
+
+| Method | What the phone needs | What it gets |
+|---|---|---|
+| **Share by QR code** | Any camera app | A short summary (score, each check's result, speeds) |
+| **Share by NFC** | NFC switched on (most Android phones, iPhone XS and newer) | The full summary as an NFC text record. Hold the phone to the back of the Flipper |
+| **Bluetooth** | The official Flipper mobile app | Any file: open `apps_data/sd_health/summary.txt` (or `report.txt`) in the app's file manager and share it |
+
+Each share also writes the latest summary to `apps_data/sd_health/summary.txt`. While NFC
+sharing is on, the Flipper emulates an NTAG216 tag holding one NDEF text record. The tag is
+read-only to the phone and stops when you press Back.
+
+### Settings
+
+Vibration, LED on result, splash screen, and what Full check does with the fake capacity test
+(Quick, Deep or Skip). Saved to `apps_data/sd_health/settings.txt`.
 
 ## How the fake capacity test works
 
@@ -36,7 +61,10 @@ The test goes below the filesystem:
 3. It writes a unique marker into each spot, then reads them all back. A spot that lost its
    marker, or whose marker turned up at a lower address (wrap-around), is past the real size.
 4. It writes the original data back and checks it.
-5. If any spots failed, a second round of 47 spots narrows down where the real storage ends.
+5. If any spots failed, a second round narrows down where the real storage ends.
+
+Quick mode uses 48 spots per round. Deep mode uses 192 per round for a more exact real size,
+processed 48 at a time so it needs no more memory than Quick.
 6. It remounts the card.
 
 No files are moved or created. **Keep the card in and the Flipper powered until it finishes.**
@@ -45,9 +73,11 @@ No files are moved or created. **Keep the card in and the Flipper powered until 
 
 | | |
 |---|---|
-| ![Splash](screenshots/1_splash.png) | ![Progress](screenshots/3_progress.png) |
-| ![Result](screenshots/4_result.png) | ![Confirm](screenshots/5_confirm.png) |
-| ![About](screenshots/6_about.png) | |
+| ![Score](screenshots/4_result.png) | ![Browse](screenshots/7_browse.png) |
+| ![History](screenshots/8_history.png) | ![QR](screenshots/9_qr.png) |
+| ![NFC](screenshots/10_nfc.png) | ![Settings](screenshots/11_settings.png) |
+| ![Progress](screenshots/3_progress.png) | ![Confirm](screenshots/5_confirm.png) |
+| ![Splash](screenshots/1_splash.png) | ![About](screenshots/6_about.png) |
 
 ## Compatibility
 
@@ -74,3 +104,6 @@ ufbt launch                   # builds, installs and runs on a connected Flipper
 Made by **NoFussIT**, https://nofussit.co.za
 
 Licensed under the MIT licence (see `LICENSE`).
+
+QR codes are made with [QR Code generator library](https://github.com/nayuki/QR-Code-generator)
+by Project Nayuki (MIT licence), included in `lib/qrcodegen`.
