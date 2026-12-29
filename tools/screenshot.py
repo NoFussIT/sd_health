@@ -67,6 +67,6 @@ def screenshot(path,scale=4):
     for y in range(64):
         for x in range(128):
             on=(data[(y//8)*128+x]>>(y%8))&1
-            px[x,y]=(0,0,0) if on else (255,140,26)
+            px[x,y]=(0,0,0) if on else (254,138,44)  # qFlipper palette
     img=img.resize((128*scale,64*scale),Image.NEAREST); img.save(path); print(path)
 if __name__=='__main__': screenshot(sys.argv[1])

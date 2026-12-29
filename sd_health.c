@@ -1,4 +1,4 @@
-// SD Card Health — check a Flipper Zero SD card for fake capacity, read
+// SD Card Health - check a Flipper Zero SD card for fake capacity, read
 // problems, space use, broken apps and speed.
 // Made by NoFussIT - https://nofussit.co.za
 // Works on official, Momentum, Unleashed and other firmwares (build per SDK).
@@ -27,7 +27,6 @@
 
 #define APP_VERSION "1.1"
 
-#define TAG "SdHealth"
 
 #define SECTOR       512u
 #define PROBE_POINTS 48
