@@ -27,7 +27,6 @@
 
 #define APP_VERSION "1.1"
 
-
 #define SECTOR       512u
 #define PROBE_POINTS 48
 #define SCAN_POINTS  1024
@@ -171,25 +170,44 @@ static uint64_t round_up(uint64_t v, uint64_t c) {
 
 static const char* mfr_name(uint8_t id) {
     switch(id) {
-    case 0x01: return "Panasonic";
-    case 0x02: return "Toshiba/Kioxia";
-    case 0x03: return "SanDisk/WD";
-    case 0x09: return "APacer";
-    case 0x12: return "Patriot";
-    case 0x1B: return "Samsung";
-    case 0x1D: return "ADATA";
-    case 0x27: return "Phison (many brands)";
-    case 0x28: return "Lexar/Micron";
-    case 0x31: return "Silicon Power";
-    case 0x41: return "Kingston";
-    case 0x6F: return "STMicro/budget OEM";
-    case 0x74: return "Transcend";
-    case 0x76: return "Patriot";
-    case 0x82: return "Sony";
-    case 0x89: return "Intenso/budget OEM";
-    case 0x9C: return "Angelbird/Hoodman";
-    case 0x9F: return "Budget OEM";
-    default: return "Unknown";
+    case 0x01:
+        return "Panasonic";
+    case 0x02:
+        return "Toshiba/Kioxia";
+    case 0x03:
+        return "SanDisk/WD";
+    case 0x09:
+        return "APacer";
+    case 0x12:
+        return "Patriot";
+    case 0x1B:
+        return "Samsung";
+    case 0x1D:
+        return "ADATA";
+    case 0x27:
+        return "Phison (many brands)";
+    case 0x28:
+        return "Lexar/Micron";
+    case 0x31:
+        return "Silicon Power";
+    case 0x41:
+        return "Kingston";
+    case 0x6F:
+        return "STMicro/budget OEM";
+    case 0x74:
+        return "Transcend";
+    case 0x76:
+        return "Patriot";
+    case 0x82:
+        return "Sony";
+    case 0x89:
+        return "Intenso/budget OEM";
+    case 0x9C:
+        return "Angelbird/Hoodman";
+    case 0x9F:
+        return "Budget OEM";
+    default:
+        return "Unknown";
     }
 }
 
@@ -199,7 +217,8 @@ static uint32_t name_nominal_gb(const char* name) {
     while(name[i]) {
         if(name[i] >= '0' && name[i] <= '9') {
             uint32_t v = 0;
-            while(name[i] >= '0' && name[i] <= '9') v = v * 10 + (uint32_t)(name[i++] - '0');
+            while(name[i] >= '0' && name[i] <= '9')
+                v = v * 10 + (uint32_t)(name[i++] - '0');
             if(name[i] == 'G' || name[i] == 'g') return v;
         } else {
             i++;
@@ -352,7 +371,8 @@ static PassResult probe_pass(
     // Phase D: put the original data back
     for(int i = n - 1; i >= 0; i--) {
         bool ok = false;
-        for(int t = 0; t < 3 && !ok; t++) ok = raw_write1(smp[i], orig + (size_t)i * SECTOR);
+        for(int t = 0; t < 3 && !ok; t++)
+            ok = raw_write1(smp[i], orig + (size_t)i * SECTOR);
         if(!ok) r.restore_fail++;
         snprintf(line, sizeof(line), "Restoring %d/%d", n - i, n);
         set_progress(app, title, line, p0 + span * (3 * n + (n - 1 - i)) / (4 * n));
@@ -439,9 +459,17 @@ static void test_info(App* app, FuriString* o) {
     fmt_size(b, sizeof(b), hi.capacity);
     if(warn)
         set_verdict(
-            app, VerdictWarn, "Looks suspicious", "%d warning sign%s\n%s %s", warn, warn > 1 ? "s" : "", hi.product_name, b);
+            app,
+            VerdictWarn,
+            "Looks suspicious",
+            "%d warning sign%s\n%s %s",
+            warn,
+            warn > 1 ? "s" : "",
+            hi.product_name,
+            b);
     else
-        set_verdict(app, VerdictGood, "No warning signs", "%s\n%s card", mfr_name(hi.manufacturer_id), b);
+        set_verdict(
+            app, VerdictGood, "No warning signs", "%s\n%s card", mfr_name(hi.manufacturer_id), b);
     furi_string_cat(
         o,
         "\nRun 'Fake capacity test'\nto be sure, and 'Space\nusage' to see what size\nto replace it with.\n");
@@ -506,7 +534,8 @@ static void test_space(App* app, FuriString* o) {
     int ntop = 0;
     FuriString* big[BIG_MAX];
     uint64_t big_sz[BIG_MAX] = {0};
-    for(int i = 0; i < BIG_MAX; i++) big[i] = furi_string_alloc();
+    for(int i = 0; i < BIG_MAX; i++)
+        big[i] = furi_string_alloc();
 
     uint64_t data = 0, alloc = 0, alloc32 = 0;
     uint32_t files = 0, dirs = 0, empty = 0;
@@ -578,7 +607,11 @@ static void test_space(App* app, FuriString* o) {
         }
         if(((files + dirs) % 64) == 0) {
             snprintf(
-                line, sizeof(line), "%lu files, %lu folders", (unsigned long)files, (unsigned long)dirs);
+                line,
+                sizeof(line),
+                "%lu files, %lu folders",
+                (unsigned long)files,
+                (unsigned long)dirs);
             uint8_t pct = used ? (uint8_t)(alloc * 99 / used) : 0;
             set_progress(app, title, line, pct > 99 ? 99 : pct);
         }
@@ -612,8 +645,7 @@ static void test_space(App* app, FuriString* o) {
     fmt_size(a, sizeof(a), data);
     furi_string_cat_printf(o, "\nYour files hold: %s\n", a);
     fmt_size(a, sizeof(a), alloc > data ? alloc - data : 0);
-    furi_string_cat_printf(
-        o, "Wasted by %luKB\nclusters: %s\n", (unsigned long)(cl / 1024), a);
+    furi_string_cat_printf(o, "Wasted by %luKB\nclusters: %s\n", (unsigned long)(cl / 1024), a);
     if(used > alloc) {
         uint64_t hidden = used - alloc;
         fmt_size(a, sizeof(a), hidden);
@@ -675,11 +707,19 @@ static void test_space(App* app, FuriString* o) {
         fmt_size(d, sizeof(d), data);
         fmt_size(w, sizeof(w), used > data ? used - data : 0);
         if(rec_gb)
-            set_verdict(app, VerdictInfo, "Space usage", "Files %s, waste %s\nBest new card: %lu GB", d, w, (unsigned long)rec_gb);
+            set_verdict(
+                app,
+                VerdictInfo,
+                "Space usage",
+                "Files %s, waste %s\nBest new card: %lu GB",
+                d,
+                w,
+                (unsigned long)rec_gb);
         else
             set_verdict(app, VerdictInfo, "Space usage", "Files %s\nwaste %s", d, w);
         if(total) {
-            uint32_t pd = (uint32_t)(data * 100 / total), pw = (uint32_t)((used > data ? used - data : 0) * 100 / total);
+            uint32_t pd = (uint32_t)(data * 100 / total),
+                     pw = (uint32_t)((used > data ? used - data : 0) * 100 / total);
             if(pd == 0 && data) pd = 1;
             if(pw == 0 && used > data) pw = 1;
             app->bar_on = true;
@@ -695,7 +735,8 @@ static void test_space(App* app, FuriString* o) {
         o,
         "Buy a known brand\n(SanDisk, Samsung,\nKingston) from a proper\nshop. Flipper takes up\nto 256 GB, FAT32 or\nexFAT.\n");
 
-    for(int i = 0; i < BIG_MAX; i++) furi_string_free(big[i]);
+    for(int i = 0; i < BIG_MAX; i++)
+        furi_string_free(big[i]);
     free(top);
 }
 
@@ -774,7 +815,8 @@ static void test_apps(App* app, FuriString* o) {
             }
             if(why) {
                 furi_string_cat_printf(problems, "- %s\n  %s\n", rel, why);
-                if(detail[0] && why[0] != 'C') furi_string_cat_printf(problems, "  (%s)\n", detail);
+                if(detail[0] && why[0] != 'C')
+                    furi_string_cat_printf(problems, "  (%s)\n", detail);
             }
             if((total % 8) == 0) {
                 snprintf(
@@ -794,9 +836,16 @@ static void test_apps(App* app, FuriString* o) {
 
     uint32_t bad = corrupt + old + newer + other;
     if(bad)
-        set_verdict(app, VerdictBad, "Problem apps", "%lu of %lu apps\nneed reinstalling", (unsigned long)bad, (unsigned long)total);
+        set_verdict(
+            app,
+            VerdictBad,
+            "Problem apps",
+            "%lu of %lu apps\nneed reinstalling",
+            (unsigned long)bad,
+            (unsigned long)total);
     else
-        set_verdict(app, VerdictGood, "All apps OK", "%lu apps checked\nnone broken", (unsigned long)total);
+        set_verdict(
+            app, VerdictGood, "All apps OK", "%lu apps checked\nnone broken", (unsigned long)total);
     furi_string_cat_printf(o, "%s\n\n", bad ? "RESULT: PROBLEMS FOUND" : "RESULT: ALL APPS OK");
     furi_string_cat_printf(o, "Firmware API: %u.%u\n", fw_major, fw_minor);
     furi_string_cat_printf(o, "Apps checked: %lu\n", (unsigned long)total);
@@ -810,12 +859,10 @@ static void test_apps(App* app, FuriString* o) {
         furi_string_cat(o, "\n-- Problem apps --\n");
         furi_string_cat(o, furi_string_get_cstr(problems));
         furi_string_cat(
-            o,
-            "\nFix: reinstall them from\nlab.flipper.net or the\nFlipper mobile app.\n");
+            o, "\nFix: reinstall them from\nlab.flipper.net or the\nFlipper mobile app.\n");
         if(corrupt > 2)
             furi_string_cat(
-                o,
-                "Several corrupt apps\npoints to a bad SD card.\nRun the fake test.\n");
+                o, "Several corrupt apps\npoints to a bad SD card.\nRun the fake test.\n");
     }
     furi_string_free(problems);
 }
@@ -881,8 +928,7 @@ static void test_probe(App* app, FuriString* o) {
                 uint32_t s = lo + (uint32_t)((uint64_t)(hi_s - lo) * (uint32_t)i / PROBE_POINTS);
                 if(s + 1 < total) smp[n++] = s;
             }
-            PassResult r2 =
-                probe_pass(app, smp, st, n, total, nonce ^ 0xA5A5A5A5u, 50, 96, title);
+            PassResult r2 = probe_pass(app, smp, st, n, total, nonce ^ 0xA5A5A5A5u, 50, 96, title);
             io += r2.io_errors;
             rfail += r2.restore_fail;
             if(!r2.aborted) {
@@ -900,8 +946,14 @@ static void test_probe(App* app, FuriString* o) {
     fmt_size(a, sizeof(a), hi.capacity);
     if(aborted) {
         furi_string_cat(o, "Stopped before any data\nwas written. Nothing\nwas changed.\n");
-        set_verdict(app, io ? VerdictBad : VerdictInfo, "Test stopped", io ? "Card failed a read\nNothing changed" : "Nothing was changed");
-        if(io) furi_string_cat(o, "\nThe card failed to read\na test spot. That alone\nis a bad sign.\n");
+        set_verdict(
+            app,
+            io ? VerdictBad : VerdictInfo,
+            "Test stopped",
+            io ? "Card failed a read\nNothing changed" : "Nothing was changed");
+        if(io)
+            furi_string_cat(
+                o, "\nThe card failed to read\na test spot. That alone\nis a bad sign.\n");
     } else if(first_bad < 0) {
         app->fake_state = 0;
         furi_string_cat_printf(
@@ -926,7 +978,13 @@ static void test_probe(App* app, FuriString* o) {
             "RESULT: DAMAGED CARD\n\n%d of %d test spots\nfailed, spread across\nthe card. It is failing.\nReplace it.\n",
             bad,
             PROBE_POINTS);
-        set_verdict(app, VerdictBad, "Damaged card", "%d of %d spots failed\nReplace it", bad, PROBE_POINTS);
+        set_verdict(
+            app,
+            VerdictBad,
+            "Damaged card",
+            "%d of %d spots failed\nReplace it",
+            bad,
+            PROBE_POINTS);
     }
     if(!aborted) {
         furi_string_cat_printf(o, "\nDetail: %d/%d spots failed", bad, PROBE_POINTS);
@@ -934,13 +992,17 @@ static void test_probe(App* app, FuriString* o) {
         furi_string_cat(o, "\n");
         if(rfail)
             furi_string_cat_printf(
-                o, "\nWARNING: %lu original\nsector(s) could not be\nput back.\n", (unsigned long)rfail);
+                o,
+                "\nWARNING: %lu original\nsector(s) could not be\nput back.\n",
+                (unsigned long)rfail);
         else
             furi_string_cat(o, "Original data put back\nand checked.\n");
     }
     if(me != FSE_OK)
         furi_string_cat_printf(
-            o, "\nSD card did not remount\n(%s).\nReboot the Flipper.\n", storage_error_get_desc(me));
+            o,
+            "\nSD card did not remount\n(%s).\nReboot the Flipper.\n",
+            storage_error_get_desc(me));
 
     free(st);
     free(smp);
@@ -978,7 +1040,12 @@ static void test_scan(App* app, FuriString* o) {
         }
         if((i & 15) == 0) {
             snprintf(
-                line, sizeof(line), "Spot %d/%d  errors %lu", i + 1, SCAN_POINTS, (unsigned long)errs);
+                line,
+                sizeof(line),
+                "Spot %d/%d  errors %lu",
+                i + 1,
+                SCAN_POINTS,
+                (unsigned long)errs);
             set_progress(app, title, line, (uint8_t)(i * 100 / SCAN_POINTS));
         }
     }
@@ -986,11 +1053,28 @@ static void test_scan(App* app, FuriString* o) {
 
     uint32_t good = done - errs;
     if(errs)
-        set_verdict(app, VerdictBad, "Read errors", "%lu of %lu spots\nfailed to read", (unsigned long)errs, (unsigned long)done);
+        set_verdict(
+            app,
+            VerdictBad,
+            "Read errors",
+            "%lu of %lu spots\nfailed to read",
+            (unsigned long)errs,
+            (unsigned long)done);
     else if(slow > done / 20)
-        set_verdict(app, VerdictWarn, "Slow spots", "%lu slow reads\nCard may be wearing", (unsigned long)slow);
+        set_verdict(
+            app,
+            VerdictWarn,
+            "Slow spots",
+            "%lu slow reads\nCard may be wearing",
+            (unsigned long)slow);
     else
-        set_verdict(app, VerdictGood, "Reads OK", "%lu spots, 0 errors\navg %lu ms", (unsigned long)done, (unsigned long)(good ? tsum / good : 0));
+        set_verdict(
+            app,
+            VerdictGood,
+            "Reads OK",
+            "%lu spots, 0 errors\navg %lu ms",
+            (unsigned long)done,
+            (unsigned long)(good ? tsum / good : 0));
     furi_string_cat_printf(
         o,
         "%s\n\n",
@@ -1052,8 +1136,7 @@ static void test_speed(App* app, FuriString* o) {
     }
     storage_file_close(f);
 
-    if(w_ok && !app->cancel &&
-       storage_file_open(f, SPEED_PATH, FSAM_READ, FSOM_OPEN_EXISTING)) {
+    if(w_ok && !app->cancel && storage_file_open(f, SPEED_PATH, FSAM_READ, FSOM_OPEN_EXISTING)) {
         uint32_t t0 = furi_get_tick();
         for(uint32_t c = 0; c < chunks && !app->cancel; c++) {
             if(storage_file_read(f, buf, SPEED_CHUNK) != SPEED_CHUNK) {
@@ -1093,7 +1176,13 @@ static void test_speed(App* app, FuriString* o) {
     }
     uint32_t kb = SPEED_BYTES / 1024;
     if(wbad || rbad)
-        set_verdict(app, VerdictBad, "Data errors", "%lu write, %lu read\nerrors", (unsigned long)wbad, (unsigned long)rbad);
+        set_verdict(
+            app,
+            VerdictBad,
+            "Data errors",
+            "%lu write, %lu read\nerrors",
+            (unsigned long)wbad,
+            (unsigned long)rbad);
     else
         set_verdict(
             app,
@@ -1136,7 +1225,8 @@ static void draw_sd_card(Canvas* c, int x, int y, int w, int h) {
     canvas_draw_line(c, x + w - 1, y + cut, x + w - 1, y + h - 1);
     canvas_draw_line(c, x, y + h - 1, x + w - 1, y + h - 1);
     canvas_draw_line(c, x, y, x, y + h - 1);
-    for(int px = x + 3; px < x + w - cut - 1; px += 3) canvas_draw_box(c, px, y + 2, 2, h / 5);
+    for(int px = x + 3; px < x + w - cut - 1; px += 3)
+        canvas_draw_box(c, px, y + 2, 2, h / 5);
     canvas_draw_rframe(c, x + 3, y + h / 2, w - 6, h / 2 - 3, 1); // label area
 }
 
@@ -1152,7 +1242,8 @@ static void draw_nofussit(Canvas* c, int cx, int y) {
     }
     canvas_draw_str(c, x + 11, y + 10, "NoFussIT");
     int sx = x + 11 + tw + 4;
-    for(int t = 0; t < 2; t++) canvas_draw_line(c, sx + 5 + t, y - 1, sx + 1 + t, y + 13);
+    for(int t = 0; t < 2; t++)
+        canvas_draw_line(c, sx + 5 + t, y - 1, sx + 1 + t, y + 13);
     int gx = sx + 8;
     for(int t = 0; t < 2; t++) {
         canvas_draw_line(c, gx + t, y, gx + 6 + t, y + 6);
@@ -1162,10 +1253,14 @@ static void draw_nofussit(Canvas* c, int cx, int y) {
 
 static const Icon* verdict_icon(Verdict v) {
     switch(v) {
-    case VerdictGood: return &I_v_good;
-    case VerdictWarn: return &I_v_warn;
-    case VerdictBad: return &I_v_bad;
-    default: return &I_v_info;
+    case VerdictGood:
+        return &I_v_good;
+    case VerdictWarn:
+        return &I_v_warn;
+    case VerdictBad:
+        return &I_v_bad;
+    default:
+        return &I_v_info;
     }
 }
 
@@ -1178,17 +1273,28 @@ static void switch_view(App* app, ViewId v) {
 
 static const char* test_title(TestId t) {
     switch(t) {
-    case TestInfo: return "Card info";
-    case TestSpace: return "Space usage";
-    case TestApps: return "App check";
-    case TestProbe: return "Fake capacity test";
-    case TestScan: return "Read scan";
-    case TestSpeed: return "Speed test";
-    case TestAll: return "Full check";
-    case TestShowReport: return "Saved reports";
-    case TestClearReports: return "Clear reports";
-    case TestAbout: return "About";
-    default: return "";
+    case TestInfo:
+        return "Card info";
+    case TestSpace:
+        return "Space usage";
+    case TestApps:
+        return "App check";
+    case TestProbe:
+        return "Fake capacity test";
+    case TestScan:
+        return "Read scan";
+    case TestSpeed:
+        return "Speed test";
+    case TestAll:
+        return "Full check";
+    case TestShowReport:
+        return "Saved reports";
+    case TestClearReports:
+        return "Clear reports";
+    case TestAbout:
+        return "About";
+    default:
+        return "";
     }
 }
 
@@ -1231,9 +1337,11 @@ static int32_t worker_fn(void* ctx) {
             furi_string_cat(app->out, "\n");
         }
         if(issues)
-            set_verdict(app, worst, "Needs attention", "%d of %d checks\nflagged a problem", issues, ran);
+            set_verdict(
+                app, worst, "Needs attention", "%d of %d checks\nflagged a problem", issues, ran);
         else
-            set_verdict(app, VerdictGood, "All checks passed", "%d checks run\nno problems found", ran);
+            set_verdict(
+                app, VerdictGood, "All checks passed", "%d checks run\nno problems found", ran);
         app->bar_on = bar_on;
         memcpy(app->bar, bar, sizeof(bar));
     } else {
@@ -1593,7 +1701,8 @@ static bool custom_cb(void* ctx, uint32_t event) {
         app->worker = NULL;
         notification_message(app->notif, &sequence_display_backlight_enforce_auto);
         notification_message(
-            app->notif, app->verdict >= VerdictWarn ? &sequence_double_vibro : &sequence_single_vibro);
+            app->notif,
+            app->verdict >= VerdictWarn ? &sequence_double_vibro : &sequence_single_vibro);
         show_summary(app, test_title(app->running));
         return true;
     }
@@ -1667,7 +1776,8 @@ static uint32_t prev_exit(void* ctx) {
     return VIEW_NONE;
 }
 
-static View* make_view(App* app, size_t model_size, ViewDrawCallback draw, ViewInputCallback input) {
+static View*
+    make_view(App* app, size_t model_size, ViewDrawCallback draw, ViewInputCallback input) {
     View* v = view_alloc();
     view_allocate_model(v, ViewModelTypeLocking, model_size);
     view_set_context(v, app);
