@@ -7,10 +7,10 @@ App(
     stack_size=6 * 1024,
     fap_category="Tools",
     fap_icon="sd_health.png",
-    fap_version="1.0",
+    fap_version="1.1",
     fap_icon_assets="images",
     sources=["*.c", "lib/qrcodegen/*.c"],
     fap_author="NoFussIT",
     fap_weburl="https://nofussit.co.za",
-    fap_description="Check your SD card: fake test, space, broken apps, speed, health score and history. Share by QR or NFC. By NoFussIT",
+    fap_description="Check your SD card: fake test, space, broken apps, speed, health score, history and Card Doctor tidy-up. Share by QR or NFC. By NoFussIT",
 )
